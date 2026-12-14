@@ -153,7 +153,7 @@ The engineering rules themselves live under
 
 **Application playbooks:**
 
-- [Pocket Password Card](arthas276/pocket-password-card/README.md) — an offline derived-password card: one fixed 8 × 10 grid from a 128-bit seed, sites as row + column + length + mode, masked 8-second reveals, a PIN mode that never appears on the printable card, and on-device seed migration with a CRC-8 checksum.
+- [Pocket Password Card](arthas276/pocket-password-card/README.md) — an offline derived-password card: one fixed 8 × 10 grid from a 128-bit seed, sites as row + column + length + mode, masked 8-second reveals, PIN values that never appear on the printable card, on-device seed migration with a CRC-8 checksum, and a v1.3 computer link (Web Serial and Web Bluetooth) with a printable wallet card (a title, the grid and an optional checksum footer - no site list, no seed) and a night-blue look.
 
 ### jakegu10086
 
