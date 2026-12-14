@@ -155,6 +155,10 @@ The engineering rules themselves live under
 
 - [Pocket Password Card](arthas276/pocket-password-card/README.md) — an offline derived-password card: one fixed 8 × 10 grid from a 128-bit seed, sites as row + column + length + mode, masked 8-second reveals, PIN values that never appear on the printable card, on-device seed migration with a CRC-8 checksum, and a v1.3 computer link (Web Serial and Web Bluetooth) with a printable wallet card (a title, the grid and an optional checksum footer - no site list, no seed) and a night-blue look.
 
+**Experience entries:**
+
+- [A Web Companion Link over Web Bluetooth and Web Serial](arthas276/web-companion-link-ble-serial.md) — on the tested Windows 11 build a web page cannot start BLE pairing (pair in the system settings first; a failed attempt can jam the pairing service), the 5-second user-activation window in front of `requestDevice()`/`requestPort()`, NimBLE logging pairing-complete when encryption is restored, serial DTR/RTS resetting the board when a port closes, GitHub Pages as the home for the companion page, and the user data a merged image can wipe.
+
 ### jakegu10086
 
 **Application playbooks:**

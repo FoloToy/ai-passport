@@ -148,6 +148,10 @@
 
 - [口袋密码卡](arthas276/pocket-password-card/README.zh_CN.md) —— 离线派生密码卡：128-bit 种子生成固定 8 × 10 字符网格，站点=行+列+长度+模式，密码默认遮蔽 8 秒显示；PIN 值不出现在卡上；种子 CRC-8 校验加机上录入实现免电脑换机迁移；v1.3 新增电脑联机（Web Serial 与 Web Bluetooth）、可打印钱包卡（标题、网格和可选的校验码页脚——没有站点清单，没有种子）与夜航蓝配色。
 
+**经验条目：**
+
+- [网页联机：Web Bluetooth 与 Web Serial 双通道](arthas276/web-companion-link-ble-serial.zh_CN.md) —— 实测的那台 Windows 11 上网页发起不了蓝牙配对（先在系统设置里配对；失败的尝试可能卡住配对服务）、`requestDevice()`/`requestPort()` 前的 5 秒用户手势窗口、NimBLE 恢复加密时也报 pairing complete、串口 DTR/RTS 在关闭端口时复位板子、配套网页托管在 GitHub Pages，以及合并镜像刷写可能清空用户数据。
+
 ### jakegu10086
 
 **应用档案：**
