@@ -151,9 +151,16 @@ The engineering rules themselves live under
 
 ### arthas276
 
+**Experience entries:**
+
+- [LVGL CJK Text Layout and Label Pixel Budgets](arthas276/lvgl-cjk-text-layout-and-label-budgets.md) — LVGL breaks CJK lines between any two glyphs with no line-start rule, a label's pixel budget must be derived from the neighbours sharing its rows, and the union-of-fonts glyph gate needs a per-file ASCII rule for subset chrome fonts.
+- [Device-Test Storage Images](arthas276/device-test-storage-images.md) — build a whole NVS partition image and flash it at the partition offset so a device test starts in a late state (one draw short of a milestone, muted, out-of-range), plus the serial-port discipline around it.
+- [Offline CJK Subset Font Generation](arthas276/offline-cjk-subset-font-generation.md) — regenerating a committed LVGL subset font without bun: npx from the npm cache driven through node's own npx-cli.js, a relative output path, and a coverage self-check.
+
 **Application playbooks:**
 
 - [Pocket Password Card](arthas276/pocket-password-card/README.md) — an offline derived-password card: one fixed 8 × 10 grid from a 128-bit seed, sites as row + column + length + mode, masked 8-second reveals, a PIN mode that never appears on the printable card, and on-device seed migration with a CRC-8 checksum.
+- [CHEER Pocket Praise Spirit](arthas276/cheer/README.md) — a fully offline praise-card companion: 224 hand-written cards in nine scenes drawn from a no-repeat bag, an 11-row scene picker, favorites, a six-stage lantern with seven glow tiers beyond it, a mute switch, and count/scene/favorites/mute persisted in NVS.
 
 ### jakegu10086
 
