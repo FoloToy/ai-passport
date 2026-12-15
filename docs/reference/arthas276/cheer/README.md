@@ -59,4 +59,6 @@ Device-tested on 2026-12-14/15 with a build from the same v1.4 sources, four rou
 3. A muted storage image with an out-of-range scene value: boot log `CHEER ready (praise 320, audio 1, mute 1)`; the scene fell back to ALL, a draw stayed silent, mute survived deep sleep, unmuting logged `mute off`.
 4. A 2000-card image: boot log `praise 2000`; the final AURORA tier shown, SAY cards drawn, favorites with CARE / FIT / SAY chips (visually confirmed; only the boot log was captured - the USB link dropped afterwards).
 
-Not verified on hardware: the intermediate glow tiers SAKURA through COMET and the five-digit progress line (host tests only), and the published v1.4 image itself (not flashed when this was written; the test used a build from the same sources).
+The published image itself was verified on 2026-12-15: `CHEER-1.4-c771b62e.bin` (byte-identical to the merged image of the release build archive) was flashed as a segmented flash and booted clean from a fresh state - boot log `App version: 2c164a1`, `CHEER ready (praise 0, audio 1, mute 0)`, no error lines - and the owner confirmed the first screen, draws, the 11-row picker with the three new scenes, mute on/off and history browsing.
+
+Not verified on hardware: the intermediate glow tiers SAKURA through COMET and the five-digit progress line (host tests only).
