@@ -130,6 +130,8 @@ cc -std=c11 -Wall -Wextra -Werror -Imain \
 
 静态门禁还将真实 BSP 和 demo 实现与轻量平台桩编译在一起，故障注入覆盖任务退出交接与停止重试、录音失败、Wi-Fi/BLE 启动回滚、按键分配与 ADC 错误、LVGL 初始化锁与重试、codec 打开/休眠/唤醒恢复。只需主机 C 编译器和 Python，不依赖 ESP-IDF 或已下载的 Managed Components。这些测试不代表真实时序、电气行为或设备兼容性；固件门禁会使用锁定依赖进行编译。
 
+基线 demo 的主机测试（`ui_pixel_math`、demo 导航、demo 运行时故障注入测试，以及深睡眠和按键唤醒的接线契约）只在 `main/demo.h` 存在时运行。替换 demo 的派生应用分支可以删除 `main/demo.h` 以及 `demo_*`、`ui_pixel*` 源文件；此时静态门禁会输出 `Baseline demo tests: SKIPPED`，须报告为未运行。请整体删除 demo：只要 `main/demo.h` 还在，所有 demo 测试都必须通过。`main/key_guard.h` 存在时始终运行其行为测试，BSP 测试始终运行。
+
 统一验证入口：
 
 ```bash
