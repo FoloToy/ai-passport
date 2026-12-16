@@ -37,6 +37,17 @@ skill 的 `SKILL.md` 定义了精确流程：检查项目、准备中英文标�
 - **封面**：一张代表产品的 JPEG / PNG / WebP 图（≤ 10 MiB）。
 - **源码**：固件仓库的公开 HTTPS Git 项目页——GitHub、Gitee、GitLab、Codeberg 或其它公开可达的 HTTPS Git 仓库页。fork 所有者从其 fork 的来源页发布，从 `git remote -v` 解析。
 
+## 配套网页
+
+有些玩法附带一个通过 Web Bluetooth 或 Web Serial 与设备通信的网页。发布流程里没有专门的字段，作者通常把网址写进玩法说明。发布前请检查：
+
+- **托管。** 网页必须以 `text/html` 提供。可以用你 fork 上的 GitHub Pages：推送一个包含网页和 `.nojekyll` 文件的分支，再为该分支启用 Pages。`raw.githubusercontent.com` 和 jsDelivr 会把 `.html` 以 `text/plain` 加 `nosniff` 返回，浏览器只会显示源码；`raw.githack.com` 曾被报告无法访问。发布后用干净的浏览器打开网址，确认能正常显示。
+- **在点击处理函数里直接打开选择器。** Chromium 只把一次点击的用户激活保留 5 秒，而 `requestDevice()` 和 `requestPort()` 都需要它。点击和调用之间不要放 `window.confirm()`、`alert()` 或耗时的 `await`；需要二次确认时，改用页面内的第二个按钮。
+- **Windows 蓝牙配对。** 在实测的那台 Windows 11 上，网页无法发起 BLE 配对，失败的尝试还可能让系统配对服务数小时不可用。请提示用户先在系统蓝牙设置里配对，连接失败不要自动重试，并在桌面端提供 Web Serial（USB 线）通道。整片重新烧录后设备会丢失配对记录，用户需要先在系统设置里删除旧条目再重新配对。
+- **固件更新与用户数据。** 从 `0x0` 写入合并镜像可能会重置 NVS，见[固件布局](../engineering/firmware-layout.zh_CN.md)。如果网页提供导出和导入，请提醒玩家在更新前先导出。
+
+每条规则背后的实测、日志和原因见经验条目[网页联机：Web Bluetooth 与 Web Serial 双通道](../../reference/arthas276/web-companion-link-ble-serial.zh_CN.md)。
+
 ## 安全与边界
 
 - 只上传到 `https://ai-passport.folotoy.cn`。发布与更新是外部变更。
