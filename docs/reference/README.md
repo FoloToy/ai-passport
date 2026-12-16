@@ -169,6 +169,12 @@ The engineering rules themselves live under
 
 - [Pocket Physics Quiz](jakegu10086/physics-quiz/README.md) — a 60-question offline physics drill that draws ten random questions per round, checks each answer instantly with a one-line explanation, and scores the round by accuracy.
 
+### lewangdev
+
+**Experience entries:**
+
+- [Drawing games and animations directly into RGB565 buffers](lewangdev/direct-rgb565-games.md) — bypass LVGL for moving scenes, reuse rows after DMA completion, and measure frame times on the device.
+
 ## Adding an experience entry
 
 Each release may produce **one or more** reusable, post-release learnings; each is
