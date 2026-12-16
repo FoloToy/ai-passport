@@ -145,6 +145,15 @@ recovery. They need only a host C compiler and Python, not ESP-IDF or downloaded
 Managed Components. They do not establish real timing, electrical behavior or
 device compatibility; the firmware gate compiles against the pinned dependencies.
 
+The baseline demo's host tests (`ui_pixel_math`, demo navigation, the demo
+runtime fault-injection tests, and the deep-sleep and key-wake wiring
+contracts) run only while `main/demo.h` exists. A derivative application
+branch that replaces the demo may delete `main/demo.h` and the `demo_*` and
+`ui_pixel*` sources; the static gate then prints `Baseline demo tests:
+SKIPPED`, which must be reported as not run. Remove the demo as a whole: while
+`main/demo.h` remains, every demo test is required. The `key_guard.h` behaviour
+test runs whenever `main/key_guard.h` exists, and the BSP tests always run.
+
 To run an individual pure-logic test:
 
 ```bash
