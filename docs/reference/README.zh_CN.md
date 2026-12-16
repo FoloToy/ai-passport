@@ -149,10 +149,11 @@
 - [LVGL 的 CJK 断行与标签像素预算](arthas276/lvgl-cjk-text-layout-and-label-budgets.zh_CN.md) —— LVGL 在任意两个字形之间断行、没有行首禁则；标签的像素预算要从同行邻居推导；全字体并集的字形门禁挡不住「错字体里的缺字」，要按文件定 ASCII 规则。
 - [设备测试的存储镜像](arthas276/device-test-storage-images.zh_CN.md) —— 用 ESP-IDF 生成整块 NVS 分区镜像并刷到分区偏移，让设备测试从后期状态开始（差一次到里程碑、已静音、越界值），以及围绕它的串口操作纪律。
 - [离线生成 CJK 子集字体](arthas276/offline-cjk-subset-font-generation.zh_CN.md) —— 没有 bun 时再生成已提交的 LVGL 子集字体：npx 走 npm 缓存、由 node 直调 npx-cli.js、输出用相对路径，并用真正的覆盖检查自校验。
+- [网页联机：Web Bluetooth 与 Web Serial 双通道](arthas276/web-companion-link-ble-serial.zh_CN.md) —— 实测的那台 Windows 11 上网页发起不了蓝牙配对（先在系统设置里配对；失败的尝试可能卡住配对服务）、`requestDevice()`/`requestPort()` 前的 5 秒用户手势窗口、NimBLE 恢复加密时也报 pairing complete、串口 DTR/RTS 在关闭端口时复位板子、配套网页托管在 GitHub Pages，以及合并镜像刷写可能清空用户数据。
 
 **应用档案：**
 
-- [口袋密码卡](arthas276/pocket-password-card/README.zh_CN.md) —— 离线派生密码卡：128-bit 种子生成固定 8 × 10 字符网格，站点=行+列+长度+模式，密码默认遮蔽 8 秒显示；PIN 模式永不印上钱包卡，种子 CRC-8 校验加机上录入实现免电脑换机迁移。
+- [口袋密码卡](arthas276/pocket-password-card/README.zh_CN.md) —— 离线派生密码卡：128-bit 种子生成固定 8 × 10 字符网格，站点=行+列+长度+模式，密码默认遮蔽 8 秒显示；PIN 值不出现在卡上；种子 CRC-8 校验加机上录入实现免电脑换机迁移；v1.3 新增电脑联机（Web Serial 与 Web Bluetooth）、可打印钱包卡（标题、网格和可选的校验码页脚——没有站点清单，没有种子）与夜航蓝配色。
 - [CHEER 夸夸精灵](arthas276/cheer/README.zh_CN.md) —— 全离线的夸夸卡小伙伴：224 张手写卡分九个场景、不放回的夸夸袋抽取，11 行场景选择器、心爱收藏、六阶段提亮灯笼加七档光辉段位、静音开关，收卡数/场景/收藏/静音全部存进 NVS。
 
 ### jakegu10086
