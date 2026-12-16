@@ -34,6 +34,36 @@ The skill's `SKILL.md` defines the exact workflow: inspect the project, prepare 
 - **Cover**: a representative JPEG / PNG / WebP image (<= 10 MiB).
 - **Source**: the public HTTPS Git page for the firmware repository — GitHub, Gitee, GitLab, Codeberg, or another publicly reachable HTTPS Git repository page. A fork owner publishes from their fork's source page, resolved from `git remote -v`.
 
+## Companion web pages
+
+Some plays ship a web page that talks to the device over Web Bluetooth or Web
+Serial. The publishing flow has no field for it, so authors usually put its
+address in the play's instructions. Check these before publishing:
+
+- **Hosting.** Serve the page as `text/html`. GitHub Pages on your fork works:
+  push a branch with the page and a `.nojekyll` file, then enable Pages for that
+  branch. `raw.githubusercontent.com` and jsDelivr serve `.html` as `text/plain`
+  with `nosniff`, so the browser shows source code; `raw.githack.com` has been
+  reported unreachable. Open the published URL in a clean browser and confirm
+  it renders.
+- **Start the chooser directly in the click handler.** Chromium keeps a click's
+  user activation for 5 seconds, and `requestDevice()` and `requestPort()` need
+  it. Do not put `window.confirm()`, `alert()` or any slow `await` between the
+  click and the call; use an in-page second button instead.
+- **Windows Bluetooth pairing.** On the Windows 11 build that was tested, a page
+  could not start BLE pairing, and a failed attempt could leave system pairing
+  unusable for hours. Tell users to pair in the system Bluetooth settings first,
+  do not auto-retry a failed connect, and offer Web Serial (USB cable) as the
+  desktop path. After a full reflash the device forgets its pairing; users must
+  delete the old entry in system settings and pair again.
+- **Firmware updates and user data.** Flashing the merged image from `0x0` can
+  reset NVS, as described in the
+  [firmware layout](../engineering/firmware-layout.md). If the page offers
+  export and import, tell players to export before updating.
+
+Measurements, logs and the reasoning behind each rule are in the experience
+entry [A Web Companion Link over Web Bluetooth and Web Serial](../../reference/arthas276/web-companion-link-ble-serial.md).
+
 ## Safety and boundaries
 
 - Upload only to `https://ai-passport.folotoy.cn`. Publishing and updating are external mutations.
