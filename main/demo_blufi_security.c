@@ -5,6 +5,7 @@
 
 #include "esp_blufi_api.h"
 #include "esp_crc.h"
+#include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_random.h"
 #include "mbedtls/aes.h"
@@ -96,6 +97,11 @@ void demo_blufi_negotiate(uint8_t *data, int len, uint8_t **output_data,
         btc_blufi_report_error(ESP_BLUFI_DH_PARAM_ERROR);
         return;
     }
+    // Logged so a heap regression shows up on the console instead of a bare
+    // phone-side timeout during negotiation.
+    ESP_LOGI(TAG, "pre-DH: dh_len=%d heap_free=%u heap_largest=%u", dh_len,
+             (unsigned)heap_caps_get_free_size(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL),
+             (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT | MALLOC_CAP_INTERNAL));
     rc = mbedtls_dhm_make_public(&s_security->dhm, dh_len,
                                  s_security->public_key, DH_KEY_LEN,
                                  random_bytes, NULL);
