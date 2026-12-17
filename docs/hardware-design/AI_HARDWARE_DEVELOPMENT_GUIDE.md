@@ -33,6 +33,7 @@ The target is the ESP32-C3 FoloToy AI Passport with ESP-IDF 5.5.3. It has 8 MB F
 | Backlight | LCD LED | GPIO21, LEDC 5 kHz/10 bit | PWM brightness control |
 | Buttons | UP/DOWN/OK resistor ladder | GPIO0 / ADC1_CH0 | Events and live-voltage page |
 | Audio | ES8311 playback and microphone | shared I2C + I2S0 full duplex | Playback and recording page |
+| Motion | QMI8658A on Motion only | shared I2C0 | Optional accelerometer and gyroscope driver |
 | Battery | CW2017 fuel gauge | shared I2C0, address `0x63` | Optional SOC and voltage driver |
 | Wi-Fi | 2.4 GHz station | initialized by the demo | Scan page |
 | Bluetooth LE | NimBLE peripheral | initialized by the demo | Non-connectable advertising page |
@@ -52,7 +53,7 @@ This table describes the signals allocated by the current BSP and build configur
 | 4 | I2S DIN | input | ES8311 to MCU |
 | 5 | I2S BCLK | output | shared by TX/RX |
 | 6 | I2S MCLK | output | required by codec configuration |
-| 7 | I2C SCL | bidirectional open drain | ES8311 and CW2017 share I2C0 |
+| 7 | I2C SCL | bidirectional open drain | ES8311, CW2017 and optional QMI8658A share I2C0 |
 | 8 | LCD SCLK | SPI output | SPI2, 80 MHz, mode 0 |
 | 9 | LCD MOSI | SPI output | no MISO; display cannot be read |
 | 10 | I2C SDA | bidirectional open drain | internal pull-up enabled; suitable external pull-ups still expected |
@@ -69,7 +70,7 @@ LCD reset and amplifier enable are `-1`: display reset uses software reset, and 
 | SPI2 | display BSP | Dedicated to the ST7789P3 in current firmware; no MISO is configured. |
 | LEDC low-speed timer 0/channel 0 | backlight BSP | New PWM users must select a non-conflicting timer/channel and recheck clock changes. |
 | ADC1 / channel 0 | button BSP | One oneshot unit is shared by button decoding and live-voltage reads; do not create a second ADC1 owner. |
-| I2C0 | `bsp_i2c` | ES8311 and CW2017 share the single bus handle; clients must not recreate the bus. |
+| I2C0 | `bsp_i2c` | ES8311, CW2017 and optional QMI8658A share the single bus handle; clients must not recreate the bus. |
 | I2S0 | audio BSP | TX and RX are full duplex and share MCLK/BCLK/WS. |
 | USB Serial/JTAG | console configuration | GPIO18/19 are part of the selected console path. |
 | Internal RAM/DMA | display, LVGL, audio, radio, tasks | No PSRAM exists; total free heap and largest contiguous block both matter. |
@@ -180,6 +181,36 @@ I2C0 uses SDA GPIO10 and SCL GPIO7. ES8311 is 7-bit address `0x18`; CW2017 is `0
 - For deep sleep, complete the CW2017 write/readback and ES8311 write/readback before calling `bsp_i2c_prepare_deep_sleep()`. That terminal call detaches SDA/SCL as inputs with both internal pulls disabled; no later I2C transaction is valid until reboot. External board pull-ups and their resulting static current remain hardware properties.
 
 Troubleshoot in order: bus-init log, scan results for `0x18`/`0x63`, power/ground/wiring/pull-ups, address format, and accidental duplicate-bus creation.
+
+### Optional motion input
+
+Only Motion has a QMI8658A. The default menu does not start it. An address
+in the scan log marked `QMI8658A?` is only a candidate. Check the result of
+[`bsp_motion_init()`](../../components/bsp/include/bsp_motion.h) and require
+several fresh samples before enabling controls.
+
+1. Serialize bus startup. Use one worker for all blocking motion calls.
+   Select `BSP_MOTION_ACCEL` for tilt or `BSP_MOTION_ACCEL_GYRO` for six axes.
+   The driver probes both candidate addresses as needed, checks the ID before
+   reset and waits for startup. Handle `ESP_ERR_NOT_FOUND` with buttons or a
+   Motion requirement message. A bus error cannot identify the hardware edition.
+2. Call `bsp_motion_read(&sample)`. Only `ESP_OK` updates the output. On
+   `ESP_ERR_NOT_FINISHED`, skip this poll and yield before trying again.
+   Track the time of the last success with a monotonic clock. The 24-bit
+   sample counter wraps and does not measure milliseconds. Expire stale input
+   even when the last value looks plausible.
+3. Use native XYZ, 8192 counts/g and 64 counts per degree/second. The
+   accelerometer-only mode sets gyro fields to zero. Keep calibration,
+   orientation and gesture thresholds in the application. See
+   [motion input in games](../reference/lewangdev/motion-input-games.md).
+4. Stop polling and call `bsp_motion_deinit()` before changing mode, recovering
+   from sustained errors or releasing the shared bus for deep sleep. It disables
+   sampling and releases only this device. If cleanup fails, retry deinit before
+   reinitializing. Do not release I2C pins and then attempt a retry.
+
+On hardware, record the edition and PCB revision. Check Standard startup without
+a sensor, then verify both modes on Motion, including a steady 1 g reading,
+rotation on each axis, restart after deinit, and concurrent audio and battery use.
 
 ## 8. ES8311 audio
 

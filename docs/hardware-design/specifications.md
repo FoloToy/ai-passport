@@ -15,6 +15,7 @@ This page defines the user-facing product specifications. Firmware pin assignmen
 | Display | ST7789P3, 240 × 320 color TFT, RGB565 |
 | Wireless | 2.4 GHz Wi-Fi 802.11 b/g/n; Bluetooth 5 LE |
 | NFC | Passive NTAG213 tag supporting ordinary NDEF read/write |
+| Motion input | Motion includes a QMI8658A three-axis accelerometer and three-axis gyroscope. Standard includes neither sensor. |
 | Function input | UP, DOWN, and OK buttons on a GPIO0 ADC resistor ladder |
 | Power input | Dedicated hardware power button |
 | Power behavior | Hold power for 0.5 seconds to start and about 2 seconds to shut down; press a function button to wake after automatic screen-off |

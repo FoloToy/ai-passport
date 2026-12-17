@@ -116,6 +116,11 @@ run_static_checks() {
         tests/test_bsp_battery.c -o "${test_dir}/test_bsp_battery"
     "${test_dir}/test_bsp_battery"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
+        -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
+        tests/test_bsp_motion.c components/bsp/src/bsp_motion.c \
+        -o "${test_dir}/test_bsp_motion"
+    "${test_dir}/test_bsp_motion"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -Itests/bsp_stubs -Icomponents/bsp/include \
         tests/test_bsp_button.c -o "${test_dir}/test_bsp_button"
     "${test_dir}/test_bsp_button"
