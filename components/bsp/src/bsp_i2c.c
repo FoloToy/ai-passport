@@ -37,7 +37,7 @@ esp_err_t bsp_i2c_scan(void) {
     //   "已被 acquire" 的分支仍会把【正式总线】的 bus 对象从 *i2c_new_bus 交出去;
     //   紧接着 err 清理路径 i2c_master_bus_destroy() 拿着它调 i2c_common_deinit_pins(),
     //   把 SDA/SCL 从 I2C 外设上解绑。此后每次事务都卡在 "clear bus failed",
-    //   ES8311 与 CW2017 一起失联。
+    //   总线上的设备一起失联。
     //   (IDF v5.5.3 实测;症状是满屏 reset hardware failed,极难反查到扫描这一步。)
     //
     // 正式总线上直接扫是安全的:i2c_master_probe() 收尾会把 status 复位成
@@ -53,7 +53,8 @@ esp_err_t bsp_i2c_scan(void) {
         if (i2c_master_probe(s_bus, addr, 50) == ESP_OK) {
             const char *who = (addr == BSP_I2C_ES8311_ADDR) ? "  <- ES8311 音频 codec"
                             : (addr == BSP_I2C_CW2017_ADDR) ? "  <- CW2017 电量计"
-                            : "";
+                            : (addr == BSP_I2C_QMI8658A_ADDR_HIGH || addr == BSP_I2C_QMI8658A_ADDR_LOW)
+                                ? "  <- QMI8658A?" : "";
             ESP_LOGI(TAG, "  发现设备 @ 0x%02X%s", addr, who);
             found++;
         }

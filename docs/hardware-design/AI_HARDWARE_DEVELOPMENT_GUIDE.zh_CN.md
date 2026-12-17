@@ -35,6 +35,7 @@ AI 应先完成以下检查：
 | 背光 | LCD LED 背光 | GPIO21，LEDC 5 kHz/10 bit | PWM 亮度控制 |
 | 按键 | UP/DOWN/OK 三键电阻分压 | GPIO0 / ADC1_CH0 | 事件与实时电压页 |
 | 音频 | ES8311，播放 + 麦克风录音 | I2C 控制 + I2S0 全双工 | 播放与录音页 |
+| 体感 | 仅 Motion 版配备 QMI8658A | 共享 I2C0 | 可选加速度计与陀螺仪驱动 |
 | 电池 | CW2017 电量计 | 共享 I2C0，地址 0x63 | 可缺省 SOC/电压驱动 |
 | Wi-Fi | ESP32-C3 2.4 GHz STA | 应用页按需初始化 | 扫描页 |
 | Bluetooth LE | ESP32-C3 NimBLE peripheral | 应用页按需初始化 | 不可连接广播页 |
@@ -54,7 +55,7 @@ AI 应先完成以下检查：
 | 4 | I2S DIN | 输入 | ES8311 → MCU，录音数据 |
 | 5 | I2S BCLK | 输出 | 与收发共用 |
 | 6 | I2S MCLK | 输出 | codec 配置要求使用 MCLK |
-| 7 | I2C SCL | 双向开漏 | ES8311 与 CW2017 共用 I2C0 |
+| 7 | I2C SCL | 双向开漏 | ES8311、CW2017 与可选的 QMI8658A 共用 I2C0 |
 | 8 | LCD SCLK | SPI 输出 | SPI2，80 MHz，mode 0 |
 | 9 | LCD MOSI | SPI 输出 | 当前没有 MISO，不能读屏 |
 | 10 | I2C SDA | 双向开漏 | 软件启用内部上拉；实际硬件仍应有合适外部上拉 |
@@ -73,7 +74,7 @@ LCD RST 和功放 PA 使能均定义为 `-1`：LCD 复位使用软件路径，�
 | SPI2 | 显示 BSP | 当前固件专用于 ST7789P3，未配置 MISO。 |
 | LEDC low-speed timer 0/channel 0 | 背光 BSP | 新 PWM 功能必须选择不冲突的 timer/channel，并复核时钟变化。 |
 | ADC1 / channel 0 | 按键 BSP | 按键识别与实时电压共用一个 oneshot unit，不可再创建第二个 ADC1 所有者。 |
-| I2C0 | `bsp_i2c` | ES8311 与 CW2017 共用唯一 bus handle，客户端不得重建总线。 |
+| I2C0 | `bsp_i2c` | ES8311、CW2017 与可选的 QMI8658A 共用唯一 bus handle，客户端不得重建总线。 |
 | I2S0 | 音频 BSP | TX/RX 全双工，共用 MCLK/BCLK/WS。 |
 | USB Serial/JTAG | 控制台配置 | GPIO18/19 属于当前控制台路径。 |
 | 内部 RAM/DMA | 显示、LVGL、音频、无线、任务 | 无 PSRAM；总空闲堆和最大连续块都必须检查。 |
@@ -117,6 +118,7 @@ app_main
 - `bsp_button.h`：三键事件与校准电压读取。
 - `bsp_audio.h`：codec 初始化、格式、阻塞式 PCM 收发和音量。
 - `bsp_battery.h`：SOC 与电压。
+- `bsp_motion.h`：可选体感芯片的初始化、采样和关闭。
 - `bsp_pins.h`：硬件常量，不承载业务逻辑。
 
 显示、按键、音频和 LVGL 成功初始化后可重复调用。显示、按键与音频在 BSP 中途失败时会释放本次取得的资源；LVGL display/回调注册失败时只移除 display，保留已初始化的 port 供重试。port 自身初始化失败需要重启，因为依赖的异步清理没有公开的完成握手。其他底层回滚失败也会明确报错并拒绝覆盖仍存活的句柄。BSP 初始化由单一所有者串行执行；当前没有统一 deinit API，不要假设可以在运行时任意销毁和重建总线/驱动。
@@ -207,13 +209,24 @@ I2C0 使用 SDA GPIO10、SCL GPIO7。ES8311 地址为 7 bit `0x18`，CW2017 为 
 重要规则：
 
 - 不要在同一个 I2C port 上为扫描或单个设备再创建临时 master bus。
-- IDF 5.5.3 中，重复建总线后走错误清理可能解绑正式 SDA/SCL，使两个芯片同时失联。扫描必须用现有总线上的 `i2c_master_probe()`。
+- IDF 5.5.3 中，重复建总线后走错误清理可能解绑正式 SDA/SCL，使总线上的设备同时失联。扫描必须用现有总线上的 `i2c_master_probe()`。
 - `bsp_i2c_scan()` 扫描 0x08–0x77，适合启动诊断；它返回 OK 只表示扫描完成，不表示一定找到设备。
 - CW2017 设备速率明确为 100 kHz。ES8311 控制接口由 `esp_codec_dev` 管理。
 - ES8311 创建控制接口时库 API 要求 8 bit 地址，因此传入 `0x18 << 1`；其他使用 7 bit 地址的 ESP-IDF API 不应照搬此移位。
 - deep sleep 时必须先完成 CW2017 和 ES8311 的写入/回读，再调用 `bsp_i2c_prepare_deep_sleep()`。该终端接口把 SDA/SCL 切换为关闭两种内部上下拉的输入；重启前不得再发起 I2C 事务。板上外部上拉电阻及其静态电流仍是硬件特性。
 
 故障定位顺序：确认 `bsp_i2c_init()` 日志 → 扫描是否看到 0x18/0x63 → 检查供电、地、SDA/SCL 和外部上拉 → 检查地址格式 → 检查是否错误创建了第二条同 port 总线。
+
+### 可选体感输入
+
+只有 Motion 版配备 QMI8658A，默认菜单不会启动它。扫描日志中的 `QMI8658A?` 只是候选地址。先检查 [`bsp_motion_init()`](../../components/bsp/include/bsp_motion.h) 的返回值，确认连续读到多个新样本后再启用体感。
+
+1. 串行完成总线启动。体感接口会阻塞，由同一个工作任务调用。倾斜检测选 `BSP_MOTION_ACCEL`，六轴采样选 `BSP_MOTION_ACCEL_GYRO`。驱动按需探测两个候选地址，先核对芯片标识，再复位并等待启动。收到 `ESP_ERR_NOT_FOUND` 时改用按键或提示需要 Motion 版。总线错误不足以判定硬件版本。
+2. 调用 `bsp_motion_read(&sample)`，仅 `ESP_OK` 会更新输出。遇到 `ESP_ERR_NOT_FINISHED` 就跳过本轮，让出 CPU 后再读。用单调时钟记录最后一次成功时间。24 位采样计数器会回绕，单位并非毫秒。即使旧读数看起来正常，过期也要停止使用。
+3. 数据按传感器原始 XYZ 排列，每 g 为 8192 个计数，每度每秒为 64 个计数。仅开加速度计时，陀螺仪字段全为零。握姿校准、屏幕方向转换和手势阈值由应用处理，参见[游戏中的体感输入](../reference/lewangdev/motion-input-games.zh_CN.md)。
+4. 切换模式、持续故障后恢复或深睡前释放共享总线时，先停采并调用 `bsp_motion_deinit()`。它关闭采样，只释放本设备句柄。清理失败时先重试清理，成功后再初始化。释放 I2C 引脚后禁止重试。
+
+实机验收时记录版本和板次。检查标准版在没有传感器时能否正常启动，再在 Motion 版验证两种模式、静止约 1 g、各轴转动、释放后重启采样，以及与音频和电量读取并用的情况。
 
 ## 8. ES8311 音频
 
