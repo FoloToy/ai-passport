@@ -174,6 +174,7 @@ The engineering rules themselves live under
 **Experience entries:**
 
 - [Drawing games and animations directly into RGB565 buffers](lewangdev/direct-rgb565-games.md) — bypass LVGL for moving scenes, reuse rows after DMA completion, and measure frame times on the device.
+- [Using the gyroscope and accelerometer in games](lewangdev/motion-input-games.md) — calibrate a comfortable grip, animate a turn, stabilize steering and detect a single shake.
 
 ## Adding an experience entry
 
