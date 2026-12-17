@@ -18,7 +18,9 @@
 
 ## 传感器与显示
 
-此离线示例需要能读到 QMI8658A 的 AI Passport **Motion 版**。**标准版**没有内置加速度计和陀螺仪。`NO SENSOR` 表示没有找到匹配的芯片，`I2C ERROR` 表示总线或初始化异常，`NO SAMPLES` 表示样本停止更新。按确定立即重试，也可等待自动重试。单次探测失败无法判定硬件版本。
+此离线示例需要能读到 QMI8658A 的 AI Passport **Motion 版**。**标准版**没有内置加速度计和陀螺仪。`NO SENSOR` 表示没有找到匹配的芯片，`I2C ERROR` 表示总线或初始化异常，`NO SAMPLES` 表示样本停止更新。单次探测失败无法判定硬件版本。
+
+传感器会先唤醒再复位，并回读配置。启动后若 500 毫秒内未获得连续样本，界面保持 `CHECKING`，自动重新初始化一次。若仍无数据，界面显示 `NO SAMPLES`。按确定立即重试，或等待 30 秒自动重试。
 
 [应用入口](main/motion/motion_app.c)由专属工作任务调用[体感驱动](components/bsp/include/bsp_motion.h)，连续获得三个新样本后才把数据交给界面。[绘制模块](main/motion/plot.c)每帧读取一次快照，每次向屏幕直传 40 行 RGB565 像素，不启动 LVGL 任务。[组件配置](main/CMakeLists.txt)只编译本示例，保留上游原测试菜单源码供主机验证。
 
@@ -27,7 +29,7 @@
 激活 ESP-IDF 5.5.3 后运行以下命令。
 
 ```sh
-git clone --single-branch --branch demo/motion-level https://github.com/lewangdev/ai-passport.git motion-level
+git clone --single-branch --branch demo/motion-level https://github.com/FoloToy/ai-passport.git motion-level
 cd motion-level
 ./tools/validate.sh
 ```

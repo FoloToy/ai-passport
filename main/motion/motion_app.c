@@ -13,6 +13,7 @@
 #include "freertos/queue.h"
 #include "freertos/task.h"
 #include "plot.h"
+#include "sample_window.h"
 #include <stdatomic.h>
 
 static QueueHandle_t latest;
@@ -47,6 +48,7 @@ static void read_battery(void *arg)
 static void sample_task(void *arg)
 {
     (void)arg;
+    bool retried = false;
     for (;;) {
         snapshot_t frame = {.status = STARTING};
         xQueueOverwrite(latest, &frame);
@@ -57,38 +59,39 @@ static void sample_task(void *arg)
             frame.status = err == ESP_ERR_NOT_FOUND ? MISSING : FAULT;
             ESP_LOGW(TAG, "Sensor unavailable (%s)", esp_err_to_name(err));
         } else {
-            uint32_t last = millis();
-            unsigned good = 0;
+            sample_window_t window = {.last_live_ms = millis(), .allow_restart = !retried};
             while (true) {
                 if (ulTaskNotifyTake(pdTRUE, 0) && frame.status == LIVE)
                     action(&frame.instrument);
                 bsp_motion_sample_t sample;
                 err = bsp_motion_read(&sample);
                 uint32_t now = millis();
-                if (err == ESP_OK) {
-                    if (now - last > 100) {
-                        good = 0;
-                        frame = (snapshot_t){.status = STARTING};
-                        xQueueOverwrite(latest, &frame);
-                    }
-                    last = now;
-                    if (good < 3) ++good;
-                    if (good == 3) {
-                        accept_sample(&frame.instrument, now, sample.accel, sample.gyro);
-                        frame.received_ms = now;
-                        if (frame.status != LIVE) ESP_LOGI(TAG, "Fresh samples");
-                        frame.status = LIVE;
-                        xQueueOverwrite(latest, &frame);
-                    }
-                } else if (now - last >= 500) {
-                    frame.status = err == ESP_ERR_NOT_FINISHED ? STALE : FAULT;
-                    ESP_LOGW(TAG, "Sample timeout (%s)", esp_err_to_name(err));
+                sample_step_t step = sample_step(&window, now, err);
+                if (step == PUBLISH_SAMPLE) {
+                    accept_sample(&frame.instrument, now, sample.accel, sample.gyro);
+                    frame.received_ms = now;
+                    if (frame.status != LIVE) ESP_LOGI(TAG, "Fresh samples");
+                    frame.status = LIVE;
+                    xQueueOverwrite(latest, &frame);
+                } else if (step == RESTART_SENSOR) {
+                    // Still CHECKING. Reinitialize once without the 30 s backoff.
+                    ESP_LOGW(TAG, "No initial stream, restarting sensor once");
                     break;
+                } else if (step == SAMPLE_EXPIRED) {
+                    frame.status = (err == ESP_ERR_NOT_FINISHED || err == ESP_OK) ? STALE : FAULT;
+                    ESP_LOGW(TAG, "Sample timeout (%s)",
+                             err == ESP_OK ? "sparse samples" : esp_err_to_name(err));
+                    break;
+                } else if (err == ESP_OK && frame.status == LIVE) {
+                    frame = (snapshot_t){.status = STARTING};
+                    xQueueOverwrite(latest, &frame);
                 }
                 vTaskDelay(pdMS_TO_TICKS(16));
             }
         }
         if (bsp_motion_deinit() != ESP_OK) frame.status = FAULT;
+        retried = frame.status == STARTING;
+        if (retried) continue;
         xQueueOverwrite(latest, &frame);
         ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(30000)); // OK retries sooner.
     }
