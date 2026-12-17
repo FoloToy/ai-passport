@@ -13,6 +13,7 @@ enum {
     CTRL1 = 0x02, CTRL2 = 0x03, CTRL3 = 0x04, CTRL7 = 0x08,
     TIMESTAMP_L = 0x30, ACCEL_X_L = 0x35,
     RESET_RESULT = 0x4d, RESET_REG = 0x60,
+    CTRL1_AWAKE = 0x40,  // sensorDisable clear, auto-increment, little endian.
     IO_MS = 5, RESET_POLLS = 50,
 };
 
@@ -57,6 +58,11 @@ static esp_err_t identify(void) {
 static esp_err_t reset_chip(void) {
     esp_err_t err = identify();  // An address ACK alone never authorizes a write.
     if (err != ESP_OK) return err;
+    // The IMU can remain in power-down across an MCU reset. Its ID is still
+    // readable, but a deferred reset can undo the later burst configuration.
+    err = write_reg(CTRL1, CTRL1_AWAKE);
+    if (err != ESP_OK) return err;
+    vTaskDelay(pdMS_TO_TICKS(20));  // Allow the oscillator to restart.
     err = write_reg(RESET_REG, 0xb0);
     if (err != ESP_OK) return err;
     vTaskDelay(pdMS_TO_TICKS(20));
@@ -76,8 +82,15 @@ static esp_err_t configure(bsp_motion_mode_t mode) {
     if (err != ESP_OK) return err;
     err = write_reg(CTRL7, 0x00);  // Configure with both sensors off.
     if (err != ESP_OK) return err;
-    err = write_reg(CTRL1, 0x40);  // Auto-increment, little endian.
+    err = write_reg(CTRL1, CTRL1_AWAKE);
     if (err != ESP_OK) return err;
+    uint8_t ctrl1;
+    err = read_reg(CTRL1, &ctrl1, 1);
+    if (err != ESP_OK) return err;
+    if (ctrl1 != CTRL1_AWAKE) {
+        ESP_LOGE(TAG, "CTRL1 readback 0x%02X, expected 0x%02X", ctrl1, CTRL1_AWAKE);
+        return ESP_ERR_INVALID_STATE;
+    }
     err = write_reg(CTRL2, gyro ? 0x15 : 0x16);  // ±4 g, 224.2 Hz or 125 Hz.
     if (err != ESP_OK) return err;
     if (gyro) {
