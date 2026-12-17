@@ -167,6 +167,7 @@
 **经验条目：**
 
 - [游戏与动画怎样绕过 LVGL，直接写入 RGB565 帧缓冲](lewangdev/direct-rgb565-games.zh_CN.md) —— 用条带送屏，等 DMA 传完再复用对应行，按场景实测帧耗时。
+- [在游戏中使用陀螺仪和加速度计](lewangdev/motion-input-games.zh_CN.md) —— 校准握姿，让飞机随手转动、跑酷换道保持稳定，并识别一次晃动。
 
 ## 新增经验条目
 
