@@ -4,22 +4,43 @@
 
 # Using the gyroscope and accelerometer in games
 
+## Check the hardware edition first
+
+AI Passport currently comes in two hardware editions.
+
+| Edition | Built-in sensors | Game controls |
+| --- | --- | --- |
+| **Motion** | QMI8658A with a three-axis gyroscope and a three-axis accelerometer | Use turns, tilts and shakes after verifying the readings. |
+| **Standard** | No built-in gyroscope or accelerometer | Use physical buttons. If supporting both editions, provide a button alternative for motion controls. |
+
+**If you cannot read the QMI8658A over I²C, you cannot develop, test or enable
+gameplay that requires the built-in gyroscope on that device.** Before enabling
+motion controls, check the chip ID and confirm that the sensors you need keep
+producing fresh, valid samples.
+
+An `ESP_OK` result from [`bsp_i2c_scan()`](../../../components/bsp/src/bsp_i2c.c)
+only means the scan completed. A single failed read cannot identify a Standard
+device either. On a known Motion device, check the bus and driver initialization
+first. Until readings recover, offer button controls or tell the player that
+this game requires a Motion device with a working sensor.
+
+## Choose a signal for the game
+
 Tilt the device to the right, hold it there, then bring it back. The gyroscope
 responds during the turn. Once you hold still, angular velocity falls close to
 zero while gravity still projects differently onto the sensor axes. Choose the
 signal based on what the game should do during that hold.
 
-| What the player sees | Signal | Without a sensor |
+| What the player sees | Signal on Motion | Controls or behavior on Standard |
 | --- | --- | --- |
 | The aircraft banks in [Rotor Meadow][pose] or the dragon turns in [Skybond][dragon] | Gravity sustains the pose. Angular velocity adds a brief swing. | Hover or flap as usual. Buttons control menus and combat. |
 | The runner stays in the right lane in [Skyrail Dash][lane] | Accelerometer tilt with separate thresholds for entering and leaving a lane | UP and DOWN steer. OK handles obstacles. |
 | A shake makes the courier stumble or fall in [Windbell Village][shake] | A short burst of acceleration changes or angular velocity peaks | Hold OK to demonstrate a fall. |
 
-The links pin the four game revisions. They add a `bsp_motion` driver for
-Motion devices equipped with a QMI8658A. Upstream `db2ac58` provides the
-shared I²C API. The motion driver lives in the game projects. The example
-boards' hardware revisions were not recorded. Verify axes and thresholds on
-the target device.
+All four linked game projects add their own `bsp_motion` driver. Upstream
+`db2ac58` provides the shared I²C API and omits this driver. The example
+boards' hardware revisions were not recorded. Verify axes and thresholds
+on the target device.
 
 ## Check that the data is fresh
 
@@ -170,7 +191,7 @@ gravity estimate and settling period.
 - **Recovery and compatibility.** Play audio and refresh battery readings while
   timing frames. Count fresh samples, duplicates, retries across conversions
   and bus errors separately. Simulate an outage and recovery in a test driver.
-  Finish a button-only run on a device without the sensor. See
+  If supporting both editions, finish a button-only run on Standard. See
   [game demo to device acceptance](../../development/engineering/game-demo-to-device-acceptance.md).
 
 [qst]: https://www.qstcorp.com/upload/pdf/202301/13-52-25%20QMI8658A%20Datasheet%20Rev%20A.pdf
