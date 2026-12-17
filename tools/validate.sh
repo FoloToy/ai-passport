@@ -120,6 +120,16 @@ run_static_checks() {
         tests/test_bsp_motion.c components/bsp/src/bsp_motion.c \
         -o "${test_dir}/test_bsp_motion"
     "${test_dir}/test_bsp_motion"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/motion \
+        -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
+        tests/test_shake.c main/motion/shake.c \
+        -lm -o "${test_dir}/test_shake"
+    "${test_dir}/test_shake"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/motion \
+        -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
+        tests/test_instrument.c main/motion/instrument.c main/motion/plot.c main/motion/shake.c \
+        -lm -o "${test_dir}/test_instrument"
+    "${test_dir}/test_instrument"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror \
         -Itests/bsp_stubs -Icomponents/bsp/include \
         tests/test_bsp_button.c -o "${test_dir}/test_bsp_button"
