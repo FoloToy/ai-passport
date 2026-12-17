@@ -121,6 +121,10 @@ run_static_checks() {
         -o "${test_dir}/test_bsp_motion"
     "${test_dir}/test_bsp_motion"
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/motion \
+        -Itests/battery_stubs -Itests/bsp_stubs \
+        tests/test_sample_window.c -o "${test_dir}/test_sample_window"
+    "${test_dir}/test_sample_window"
+    "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain/motion \
         -Itests/battery_stubs -Itests/bsp_stubs -Icomponents/bsp/include \
         tests/test_scope.c main/motion/instrument.c main/motion/plot.c \
         -lm -o "${test_dir}/test_scope"

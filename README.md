@@ -18,7 +18,9 @@ Watch the three native acceleration channels in milligravity units (1000 mg = 1 
 
 ## Sensor and display
 
-This offline demo requires an AI Passport **Motion** with a working QMI8658A. **Standard** has no built-in accelerometer or gyroscope. `NO SENSOR`, `I2C ERROR` and `NO SAMPLES` distinguish absence or ID mismatch, bus trouble and stalled samples. Press OK to retry, or wait for the automatic retry. A failed probe alone cannot identify the edition.
+This offline demo requires an AI Passport **Motion** with a working QMI8658A. **Standard** has no built-in accelerometer or gyroscope. `NO SENSOR`, `I2C ERROR` and `NO SAMPLES` distinguish absence or ID mismatch, bus trouble and stalled samples. A failed probe alone cannot identify the edition.
+
+The driver wakes the sensor before resetting it and checks the configuration. If a stream fails to start within 500 ms of setup, the display stays on `CHECKING` for one immediate restart. If samples are still missing, `NO SAMPLES` appears. Press OK to retry or wait 30 seconds.
 
 [The application](main/motion/motion_app.c) owns the [motion driver](components/bsp/include/bsp_motion.h) from a single worker. It waits for three fresh samples before publishing a view. [The renderer](main/motion/plot.c) takes one snapshot per frame and sends 40-row RGB565 strips directly to the LCD. No LVGL task runs. The [component definition](main/CMakeLists.txt) selects this application. The upstream test menu sources remain for host checks.
 
@@ -27,7 +29,7 @@ This offline demo requires an AI Passport **Motion** with a working QMI8658A. **
 With ESP-IDF 5.5.3 activated, run
 
 ```sh
-git clone --single-branch --branch demo/motion-scope https://github.com/lewangdev/ai-passport.git motion-scope
+git clone --single-branch --branch demo/motion-scope https://github.com/FoloToy/ai-passport.git motion-scope
 cd motion-scope
 ./tools/validate.sh
 ```
