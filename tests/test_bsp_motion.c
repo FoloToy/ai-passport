@@ -11,10 +11,11 @@
 enum { HIGH = BSP_I2C_QMI8658A_ADDR_HIGH, LOW = BSP_I2C_QMI8658A_ADDR_LOW, ID = 0x05 };
 
 static const uint8_t six_axis_setup[][2] = {
-    {0x60, 0xb0}, {8, 0}, {2, 0x40}, {3, 0x15}, {4, 0x55}, {8, 3},
+    {2, 0x40}, {0x60, 0xb0}, {8, 0}, {2, 0x40}, {3, 0x15}, {4, 0x55}, {8, 3},
 };
+enum { SIX_AXIS_WRITES = sizeof(six_axis_setup) / sizeof(six_axis_setup[0]) };
 static const uint8_t accel_setup[][2] = {
-    {0x60, 0xb0}, {8, 0}, {2, 0x40}, {3, 0x16}, {8, 1},
+    {2, 0x40}, {0x60, 0xb0}, {8, 0}, {2, 0x40}, {3, 0x16}, {8, 1},
 };
 static const uint8_t sample_bytes[12] = {
     0, 32, 0, 224, 255, 127, 255, 255, 0, 128, 64, 0,
@@ -22,10 +23,10 @@ static const uint8_t sample_bytes[12] = {
 
 static int bus_token;
 static struct {
-    uint8_t ids[128], after_reset_id, enabled, burst[12], writes[16][2];
+    uint8_t ids[128], after_reset_id, ctrl1_readback, enabled, burst[12], writes[32][2];
     uint16_t attached;
     unsigned starts, probes, reads, nwrites, removes, polls, busy_polls;
-    unsigned elapsed_ms, reset_ms, crossings;
+    unsigned elapsed_ms, wake_ms, reset_ms, crossings;
     uint32_t stamp;
     bool identified, fail_bus, fail_probe, fail_add, fail_disable, fail_remove;
     unsigned fail_read_at, fail_write_at;
@@ -36,6 +37,7 @@ static void reset_bus(void)
     assert(!fake.attached && !fake.enabled);
     memset(&fake, 0, sizeof(fake));
     fake.ids[HIGH] = fake.after_reset_id = ID;
+    fake.ctrl1_readback = 0x40;
     memcpy(fake.burst, sample_bytes, sizeof(sample_bytes));
 }
 
@@ -70,6 +72,7 @@ esp_err_t i2c_master_bus_add_device(i2c_master_bus_handle_t bus,
     if (fake.fail_add) return ESP_ERR_NO_MEM;
     fake.attached = cfg->device_address;
     fake.identified = false;
+    fake.wake_ms = 0; // A powered-down chip still answers WHO_AM_I.
     fake.reset_ms = 0;
     *device = &fake.attached;
     return ESP_OK;
@@ -92,8 +95,12 @@ esp_err_t i2c_master_transmit(i2c_master_dev_handle_t device, const uint8_t *dat
     assert(length == 2 && timeout_ms == 5);
     assert(fake.nwrites < sizeof(fake.writes) / sizeof(fake.writes[0]));
     memcpy(fake.writes[fake.nwrites++], data, length);
-    if (data[0] == 0x60) {
+    if (data[0] == 2) {
+        assert(data[1] == 0x40);
+        if (!fake.reset_ms) fake.wake_ms = fake.elapsed_ms;
+    } else if (data[0] == 0x60) {
         assert(data[1] == 0xb0);
+        assert(fake.wake_ms && fake.elapsed_ms >= fake.wake_ms + 20);
         fake.identified = false;
         fake.reset_ms = fake.elapsed_ms;
         fake.polls = 0;
@@ -116,6 +123,11 @@ esp_err_t i2c_master_transmit_receive(i2c_master_dev_handle_t device,
         assert(len == 1 && (!fake.reset_ms || fake.polls > fake.busy_polls));
         *out = fake.reset_ms ? fake.after_reset_id : fake.ids[fake.attached];
         fake.identified = *out == ID;
+        break;
+    case 0x02: // CTRL1, immediately after the post-reset write.
+        assert(len == 1 && fake.reset_ms && fake.identified && !fake.enabled);
+        assert(fake.writes[fake.nwrites - 1][0] == 2);
+        *out = fake.ctrl1_readback;
         break;
     case 0x4d: // RESET_RESULT
         assert(len == 1 && fake.reset_ms && fake.polls < 50);
@@ -186,30 +198,41 @@ static void test_probe(void)
 
 static void test_setup_failures(void)
 {
-    // Initial ID, reset status, second ID. Transport errors must stop the probe.
-    for (unsigned i = 1; i <= 3; ++i) {
+    // Initial ID, reset status, second ID, CTRL1. Transport errors stop the probe.
+    static const uint8_t writes_before_read[] = {0, 2, 2, 4};
+    for (unsigned i = 0; i < sizeof(writes_before_read); ++i) {
         reset_bus();
-        fake.fail_read_at = i;
+        fake.fail_read_at = i + 1;
         assert(bsp_motion_init(BSP_MOTION_ACCEL_GYRO) == ESP_ERR_TIMEOUT);
-        assert(fake.reads == i && fake.nwrites == (i == 1 ? 0u : 1u));
-        assert(fake.probes == 1 && !fake.attached);
+        assert(fake.reads == i + 1 && fake.nwrites == writes_before_read[i]);
+        assert(fake.probes == 1 && fake.removes == 1 && !fake.attached);
         expect_read_error(ESP_ERR_INVALID_STATE, 0);
     }
 
     reset_bus();
+    fake.ctrl1_readback = 0x41;
+    assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_ERR_INVALID_STATE);
+    assert(fake.reads == 4 && fake.nwrites == 4 && !fake.enabled);
+    assert(fake.probes == 1 && fake.removes == 1 && !fake.attached);
+    expect_read_error(ESP_ERR_INVALID_STATE, 0);
+    fake.ctrl1_readback = 0x40;
+    assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_OK);
+    assert(bsp_motion_deinit() == ESP_OK);
+
+    reset_bus();
     fake.after_reset_id = 0x12;
     assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_ERR_NOT_FOUND);
-    assert(fake.nwrites == 1 && !fake.attached);
+    assert(fake.nwrites == 2 && !fake.attached);
 
     reset_bus();
     fake.busy_polls = 50;
     assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_ERR_TIMEOUT);
-    assert(fake.polls == 50 && fake.nwrites == 1 && !fake.attached);
+    assert(fake.polls == 50 && fake.nwrites == 2 && !fake.attached);
     fake.busy_polls = 49;
     assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_OK && fake.polls == 50);
     assert(bsp_motion_deinit() == ESP_OK);
 
-    for (unsigned i = 1; i <= sizeof(six_axis_setup) / sizeof(six_axis_setup[0]); ++i) {
+    for (unsigned i = 1; i <= SIX_AXIS_WRITES; ++i) {
         reset_bus();
         fake.fail_write_at = i;
         assert(bsp_motion_init(BSP_MOTION_ACCEL_GYRO) == ESP_FAIL);
@@ -225,10 +248,10 @@ static void test_modes_and_frames(void)
     reset_bus();
     fake.ids[LOW] = ID;
     assert(bsp_motion_init(BSP_MOTION_ACCEL_GYRO) == ESP_OK);
-    assert(fake.attached == HIGH && fake.probes == 1 && fake.elapsed_ms >= 290);
+    assert(fake.attached == HIGH && fake.probes == 1 && fake.elapsed_ms >= 310);
     assert(bsp_motion_init(BSP_MOTION_ACCEL_GYRO) == ESP_OK);
     assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_ERR_INVALID_STATE);
-    assert(fake.starts == 1 && fake.nwrites * 2 == sizeof(six_axis_setup));
+    assert(fake.starts == 1 && fake.reads == 4 && fake.nwrites == SIX_AXIS_WRITES);
     assert(memcmp(fake.writes, six_axis_setup, sizeof(six_axis_setup)) == 0);
     assert(bsp_motion_read(NULL) == ESP_ERR_INVALID_ARG);
 
@@ -265,7 +288,7 @@ static void test_modes_and_frames(void)
     // Switch modes. The first frame can have the same stamp as the last session.
     unsigned previous_writes = fake.nwrites, started = fake.elapsed_ms;
     assert(bsp_motion_init(BSP_MOTION_ACCEL) == ESP_OK);
-    assert(fake.elapsed_ms >= started + 80);
+    assert(fake.elapsed_ms >= started + 100);
     assert((fake.nwrites - previous_writes) * 2 == sizeof(accel_setup));
     assert(memcmp(fake.writes + previous_writes, accel_setup, sizeof(accel_setup)) == 0);
     assert(bsp_motion_read(&sample) == ESP_OK && sample.timestamp == fake.stamp);
@@ -323,7 +346,16 @@ static void test_cleanup_retries(void)
     assert(bsp_motion_deinit() == ESP_OK && !fake.nwrites);
 
     reset_bus();
-    fake.fail_write_at = 6; // Enable took effect, rollback also fails.
+    fake.ctrl1_readback = 0; // Auto-increment lost. Removal must be retried.
+    fake.fail_remove = true;
+    assert(bsp_motion_init(BSP_MOTION_ACCEL_GYRO) == ESP_FAIL);
+    assert(fake.nwrites == 4 && !fake.enabled && fake.removes == 1);
+    expect_cleanup_pending();
+    fake.fail_remove = false;
+    assert(bsp_motion_deinit() == ESP_OK && fake.nwrites == 4 && !fake.attached);
+
+    reset_bus();
+    fake.fail_write_at = SIX_AXIS_WRITES; // Enable took effect, rollback also fails.
     fake.fail_disable = true;
     assert(bsp_motion_init(BSP_MOTION_ACCEL_GYRO) == ESP_ERR_TIMEOUT);
     assert(fake.enabled == 3 && !fake.removes);
