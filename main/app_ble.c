@@ -34,7 +34,8 @@
 #include "host/ble_gatt.h"
 #include "host/ble_hs.h"
 #include "host/ble_hs_mbuf.h"
-#include "host/util/ble_hs_util.h"
+#include "host/util/util.h"
+#include "os/os_mbuf.h"
 #include "services/gap/ble_svc_gap.h"
 
 static const char *TAG = "mochi_ble";
@@ -57,6 +58,8 @@ static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
 static uint16_t s_card_val_handle;
 static uint16_t s_ack_val_handle;
 static bool s_notify_enabled;
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg);
 
 /* ---- sync_io_t: advertising relay --------------------------------------- */
 
@@ -167,11 +170,12 @@ static int chr_card_access(uint16_t conn_handle, uint16_t attr_handle,
         return BLE_ATT_ERR_READ_NOT_PERMITTED;
     }
     uint16_t om_len = OS_MBUF_PKTLEN(ctxt->om);
-    if (ble_hs_mbuf_pullup(ctxt->om, om_len) != 0) {
+    struct os_mbuf *om = os_mbuf_pullup(ctxt->om, om_len);
+    if (om == NULL) {
         return BLE_ATT_ERR_INSUFFICIENT_RES;
     }
     /* logic layer validates (G-01/G-04/ver) and notifies the ACK itself */
-    sync_write_card(s_sync, ctxt->om->om_data, om_len);
+    sync_write_card(s_sync, om->om_data, om_len);
     return 0;
 }
 
@@ -264,7 +268,7 @@ static int gap_event_cb(struct ble_gap_event *event, void *arg)
         return 0;
 
     case BLE_GAP_EVENT_SUBSCRIBE:
-        if (event->subscribe.chr_val_handle == s_ack_val_handle) {
+        if (event->subscribe.attr_handle == s_ack_val_handle) {
             s_notify_enabled = event->subscribe.cur_notify != 0;
             ESP_LOGI(TAG, "ACK notify %s",
                      s_notify_enabled ? "subscribed" : "unsubscribed");
@@ -372,6 +376,11 @@ esp_err_t mochi_ble_start(sync_ctx_t *sync)
     nimble_port_freertos_init(host_task);
     ESP_LOGI(TAG, "Card Sync v1.1 peripheral ready (%s)", s_adv_name);
     return ESP_OK;
+}
+
+bool mochi_ble_connected(void)
+{
+    return s_conn != BLE_HS_CONN_HANDLE_NONE;
 }
 
 void mochi_ble_pump(void)

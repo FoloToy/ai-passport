@@ -29,7 +29,7 @@ void bsp_panel_off(void)
      * and MUST NOT be used at runtime. */
     esp_lcd_panel_handle_t p = bsp_display_panel();
     if (p != NULL) {
-        esp_lcd_panel_disp_off(p);
+        esp_lcd_panel_disp_on_off(p, false);
     } else {
         ESP_LOGE(TAG, "bsp_panel_off: no panel");
     }
@@ -39,7 +39,7 @@ void bsp_panel_on(void)
 {
     esp_lcd_panel_handle_t p = bsp_display_panel();
     if (p != NULL) {
-        esp_lcd_panel_disp_on(p);
+        esp_lcd_panel_disp_on_off(p, true);
     } else {
         ESP_LOGE(TAG, "bsp_panel_on: no panel");
     }

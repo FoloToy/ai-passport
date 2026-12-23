@@ -1,0 +1,5 @@
+# Visual regression loop debug variant (fix/visual-loop).
+# NEVER flash as a release image: streams boot scenes over the console.
+CONFIG_MOCHI_DEBUG_DUMP=y
+CONFIG_MOCHI_DUMP_ON_BOOT=y
+CONFIG_MOCHI_DEBUG_COLORPAGE=y
