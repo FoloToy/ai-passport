@@ -20,6 +20,7 @@
 // TC-S1BLE-023 fault injection (Kconfig MOCHI_FAULT_NVS_ONCE, default n):
 // the FIRST flash_store after boot reports failure once -> ACK(2), seq
 // unchanged; the next write commits normally. Never in release images.
+#include "ble_adv_name.h"
 #include "ble_card_sync.h"
 
 #include <stdio.h>
@@ -342,15 +343,26 @@ static void on_hs_sync(void)
      * addresses the BT address is the base (Wi-Fi STA) MAC + 2 in the last
      * octet, so the tail esptool prints (e.g. ...:74:5c) reads 2 lower than
      * the advertised name (...:74:5e). The name follows the on-air BT
-     * address, which is what a phone scan shows. */
+     * address, which is what a phone scan shows.
+     * The formatting itself is the pure, host-tested
+     * mochi_ble_format_adv_name() (main/ble_adv_name.c,
+     * tests/test_ble_adv_name.c; DEF-20261223-BLE-02). */
     uint8_t addr[6] = { 0 };
     if (ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, addr, NULL) != 0 &&
         ble_hs_id_copy_addr(s_own_addr_type, addr, NULL) != 0) {
         memset(addr, 0, sizeof(addr));
         ESP_LOGW(TAG, "no identity address; advertising as Mochi-0000");
     }
-    snprintf(s_adv_name, sizeof(s_adv_name), "Mochi-%02X%02X",
-             addr[1], addr[0]);
+    if (mochi_ble_format_adv_name(addr, s_adv_name,
+                                  sizeof(s_adv_name)) < 0) {
+        /* cannot happen with a 16-byte buffer; never hand GAP a
+         * partial name */
+        static const uint8_t no_addr[6] = { 0 };
+        ESP_LOGE(TAG, "adv name does not fit (%u B); using Mochi-0000",
+                 (unsigned)sizeof(s_adv_name));
+        (void)mochi_ble_format_adv_name(no_addr, s_adv_name,
+                                        sizeof(s_adv_name));
+    }
     ble_svc_gap_device_name_set(s_adv_name);
 
     struct ble_hs_adv_fields fields;
@@ -418,7 +430,9 @@ esp_err_t mochi_ble_start(sync_ctx_t *sync)
     s_hs_synced = false;
     s_own_addr_type = BLE_OWN_ADDR_PUBLIC;
     /* provisional until on_hs_sync() reads the real identity address */
-    snprintf(s_adv_name, sizeof(s_adv_name), "Mochi-0000");
+    static const uint8_t no_addr[6] = { 0 };
+    (void)mochi_ble_format_adv_name(no_addr, s_adv_name,
+                                    sizeof(s_adv_name));
 
     esp_err_t err = nimble_port_init();
     if (err != ESP_OK) {

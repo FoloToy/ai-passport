@@ -118,6 +118,15 @@ run_static_checks() {
         "${test_dir}/test_modp_framing"
         python3 tools/dump_decode.py --selftest
     fi
+    # BLE advertising name (DEF-20261223-BLE-02, TC-S1BLE-010): the
+    # device name is a pure function of the NimBLE identity address,
+    # so the display-order MAC tail is pinned on the host.
+    if [[ -f main/ble_adv_name.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            tests/test_ble_adv_name.c main/ble_adv_name.c \
+            -o "${test_dir}/test_ble_adv_name"
+        "${test_dir}/test_ble_adv_name"
+    fi
     # L0 host golden render (visual loop): canonical .raw scenes + PNGs.
     if [[ -f tests/test_render_golden.c ]]; then
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain -Imain/fw/include \

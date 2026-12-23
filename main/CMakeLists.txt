@@ -9,6 +9,7 @@ idf_component_register(
          "app_bsp.c"
          "app_button.c"
          "app_ble.c"
+         "ble_adv_name.c"
          "app_render.c"
          "render_port.c"
          "font_ui.c"
