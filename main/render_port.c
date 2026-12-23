@@ -32,7 +32,9 @@
 
 static const char *TAG = "render_port";
 
-static SemaphoreHandle_t s_color_done;
+/* read by the SPI post-transaction ISR: keep the handle visible to
+ * the compiler across the task/ISR boundary. */
+static volatile SemaphoreHandle_t s_color_done;
 static uint32_t s_timeouts;
 static bool s_stall_warned;
 
@@ -68,16 +70,21 @@ static bool ensure_trans_done_cb(void)
         ESP_LOGE(TAG, "no memory for the trans-done semaphore");
         return false;
     }
+    /* Publish BEFORE registering: color_trans_done_cb() runs in the SPI
+     * post-transaction ISR and dereferences s_color_done, so a transfer that
+     * completed between registration and assignment would give on a NULL
+     * handle. Unpublish again when registration fails. */
+    s_color_done = sem;
     esp_lcd_panel_io_callbacks_t cbs = {
         .on_color_trans_done = color_trans_done_cb,
     };
     esp_err_t e = esp_lcd_panel_io_register_event_callbacks(io, &cbs, NULL);
     if (e != ESP_OK) {
         ESP_LOGE(TAG, "register_event_callbacks failed: %s", esp_err_to_name(e));
+        s_color_done = NULL;
         vSemaphoreDelete(sem);
         return false;
     }
-    s_color_done = sem;
     ESP_LOGI(TAG, "color trans_done callback registered (io=%p): "
              "flush_wait is DMA-synchronised", (void *)io);
     return true;
