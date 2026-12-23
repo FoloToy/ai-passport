@@ -198,13 +198,19 @@ void app_main(void)
         ESP_ERROR_CHECK(nvs_flash_init());
     }
 
+    ESP_ERROR_CHECK(bsp_display_init());
 #if CONFIG_MOCHI_DEBUG_DUMP
     /* visual loop: wrap the esp_lcd port with the MODP streaming port so
      * every boot-scene band is captured (armed; auto-disarms after the
-     * boot scenes when MOCHI_DUMP_ON_BOOT). */
+     * boot scenes when MOCHI_DUMP_ON_BOOT).
+     * MUST come after bsp_display_init(): render_port_capture() resolves
+     * render_port_esp_lcd(), which registers the SPI color-trans-done
+     * callback on bsp_display_io(). Attached before the panel existed it
+     * got a NULL io handle, never retried, and every flush_wait degraded
+     * to a 2 ms guess (VISLOOP round 1, 171 ms). render_init() only
+     * attaches its own default port when none is attached yet. */
     render_attach_port(render_port_capture());
 #endif
-    ESP_ERROR_CHECK(bsp_display_init());
     render_init();
 
     /* CW2017 fuel gauge; a missing chip only degrades the battery readout */
