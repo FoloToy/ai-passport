@@ -7,7 +7,8 @@
 //   0x0002 write  card blob (<=160 B, single write, no chunking)
 //   0x0003 notify 8B ACK/state/battery/seq
 //   0x0004 read   8B device info (fw 1.1.0, card fmt v1)
-//   advertising name Mochi-XXXX (last two public-address bytes, hex);
+//   advertising name Mochi-XXXX (last two public-address bytes in
+//   display order, hex);
 //   advertising only inside the sync logic's 60 s window (sync_tick owns
 //   the timing; this port is a dumb relay).
 //
@@ -328,9 +329,20 @@ static void on_hs_sync(void)
         s_own_addr_type = BLE_OWN_ADDR_PUBLIC;
     }
 
-    /* advertising name: Mochi-XXXX, XXXX = last two address bytes hex
-     * (contract: last two PUBLIC-address bytes; the inferred type is only a
-     * fallback for a chip without a public identity). */
+    /* advertising name: Mochi-XXXX, XXXX = last two bytes of the BLE
+     * identity address in DISPLAY order, hex (contract:
+     * shared/sprint1_ble_card_sync.md section 1 and TC-S1BLE-010,
+     * "MAC last 2 bytes hex"; the inferred type is only a fallback for a
+     * chip without a public identity).
+     * NimBLE hands the address over little-endian: addr[0] is the LAST
+     * octet of the printed MAC and addr[5] the first, so the display-order
+     * tail is addr[1], addr[0]. VISLOOP round 2 used addr[4], addr[5] and
+     * advertised Mochi-A2AC, i.e. the display-order HEAD (and swapped).
+     * NOTE for SDET/MobileRD: on ESP32-C3 with four universal MAC
+     * addresses the BT address is the base (Wi-Fi STA) MAC + 2 in the last
+     * octet, so the tail esptool prints (e.g. ...:74:5c) reads 2 lower than
+     * the advertised name (...:74:5e). The name follows the on-air BT
+     * address, which is what a phone scan shows. */
     uint8_t addr[6] = { 0 };
     if (ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, addr, NULL) != 0 &&
         ble_hs_id_copy_addr(s_own_addr_type, addr, NULL) != 0) {
@@ -338,7 +350,7 @@ static void on_hs_sync(void)
         ESP_LOGW(TAG, "no identity address; advertising as Mochi-0000");
     }
     snprintf(s_adv_name, sizeof(s_adv_name), "Mochi-%02X%02X",
-             addr[4], addr[5]);
+             addr[1], addr[0]);
     ble_svc_gap_device_name_set(s_adv_name);
 
     struct ble_hs_adv_fields fields;
