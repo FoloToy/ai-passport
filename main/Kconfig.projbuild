@@ -1,0 +1,36 @@
+menu "Mochi companion app"
+
+    config MOCHI_FAULT_NVS_ONCE
+        bool "Fail the first postcard NVS commit after boot (test injection)"
+        default n
+        help
+            TC-S1BLE-023 fault injection: the first flash_store after boot
+            reports failure to the sync logic (ACK(2), seq unchanged) and
+            recovers automatically; the next write commits normally.
+            Never enable this in release firmware.
+
+    config MOCHI_DEBUG_DUMP
+        bool "Stream rendered frames to the USB console (visual regression loop)"
+        default n
+        help
+            Visual loop Layer 1: wraps the esp_lcd render port and streams
+            every band as MODP v1 frames to the USB Serial/JTAG console.
+            Debug builds only - never enable in release firmware.
+
+    config MOCHI_DUMP_ON_BOOT
+        bool "Dump the boot scenes once, then disarm"
+        depends on MOCHI_DEBUG_DUMP
+        default y
+        help
+            Streams the boot scene(s) after the first render and then stops,
+            so the console stays quiet for normal operation.
+
+    config MOCHI_DEBUG_COLORPAGE
+        bool "Render the 5-color self-test page as the first boot scene"
+        default n
+        help
+            Red/green/blue/white/black 64-row bands. Boot dump of this page
+            lets the host decoder auto-judge RGB565 byte swap; a photo of it
+            judges panel polarity (INVERT_COLOR / MADCTL / BGR) and optics.
+
+endmenu

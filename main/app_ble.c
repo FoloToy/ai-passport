@@ -1,0 +1,382 @@
+// app_ble.c - NimBLE port for Card Sync v1.1 (peripheral).
+//
+// Implements the sync_io_t vtable for the host-testable logic layer
+// (fw/src/ble_card_sync.c) against ESP-IDF NimBLE, exactly per the frozen
+// contract shared/sprint1_ble_card_sync.md:
+//   service 5F6B0001-6D4A-4B2E-8C7F-3E9A1B0D5C42
+//   0x0002 write  card blob (<=160 B, single write, no chunking)
+//   0x0003 notify 8B ACK/state/battery/seq
+//   0x0004 read   8B device info (fw 1.1.0, card fmt v1)
+//   advertising name Mochi-XXXX (last two public-address bytes, hex);
+//   advertising only inside the sync logic's 60 s window (sync_tick owns
+//   the timing; this port is a dumb relay).
+//
+// NVS "latest postcard" slot: namespace "mochi", keys "card" (blob) +
+// "seq" (u32). flash_store runs synchronously in the NimBLE host task and
+// then reports via sync_flash_commit() (the async completion the logic
+// layer expects).
+//
+// TC-S1BLE-023 fault injection (Kconfig MOCHI_FAULT_NVS_ONCE, default n):
+// the FIRST flash_store after boot reports failure once -> ACK(2), seq
+// unchanged; the next write commits normally. Never in release images.
+#include "ble_card_sync.h"
+
+#include <stdio.h>
+#include <string.h>
+
+#include "esp_err.h"
+#include "esp_log.h"
+#include "nvs_flash.h"
+
+#include "nimble/nimble_port.h"
+#include "nimble/nimble_port_freertos.h"
+#include "host/ble_gap.h"
+#include "host/ble_gatt.h"
+#include "host/ble_hs.h"
+#include "host/ble_hs_mbuf.h"
+#include "host/util/ble_hs_util.h"
+#include "services/gap/ble_svc_gap.h"
+
+static const char *TAG = "mochi_ble";
+
+/* ---- UUIDs: base 5F6Bxxxx-6D4A-4B2E-8C7F-3E9A1B0D5C42 (wire-reversed
+ * byte order for NimBLE's 128-bit initializer). ------------------------ */
+#define MOCHI_UUID128(bytes_mid) \
+    { { 0x42, 0x5c, 0x0d, 0x1b, 0x9a, 0x3e, 0x7f, 0x8c, \
+        0x2e, 0x4b, 0x4a, 0x6d, (bytes_mid), 0x00, 0x6b, 0x5f } }
+
+static const ble_uuid128_t g_svc_uuid  = MOCHI_UUID128(0x01);
+static const ble_uuid128_t g_card_uuid = MOCHI_UUID128(0x02);
+static const ble_uuid128_t g_ack_uuid   = MOCHI_UUID128(0x03);
+static const ble_uuid128_t g_info_uuid  = MOCHI_UUID128(0x04);
+
+static sync_ctx_t *s_sync;
+static char s_adv_name[16];
+static bool s_fault_done;                /* MOCHI_FAULT_NVS_ONCE latch  */
+static uint16_t s_conn = BLE_HS_CONN_HANDLE_NONE;
+static uint16_t s_card_val_handle;
+static uint16_t s_ack_val_handle;
+static bool s_notify_enabled;
+
+/* ---- sync_io_t: advertising relay --------------------------------------- */
+
+static void port_adv_start(void)
+{
+    if (s_conn != BLE_HS_CONN_HANDLE_NONE) {
+        return;                          /* central still connected */
+    }
+    struct ble_gap_adv_params params;
+    memset(&params, 0, sizeof(params));
+    params.conn_mode = BLE_GAP_CONN_MODE_UND;
+    params.disc_mode = BLE_GAP_DISC_MODE_GEN;
+    int rc = ble_gap_adv_start(BLE_OWN_ADDR_PUBLIC, NULL, BLE_HS_FOREVER,
+                              &params, gap_event_cb, NULL);
+    if (rc == 0) {
+        ESP_LOGI(TAG, "advertising as %s", s_adv_name);
+    } else {
+        ESP_LOGE(TAG, "adv_start failed rc=%d", rc);
+    }
+}
+
+static void port_adv_stop(void)
+{
+    int rc = ble_gap_adv_stop();
+    if (rc != 0 && rc != BLE_HS_EALREADY && rc != BLE_HS_ENOADDR) {
+        ESP_LOGE(TAG, "adv_stop rc=%d", rc);
+    }
+}
+
+/* ---- sync_io_t: ACK notify on 0x0003 ------------------------------------ */
+
+static void port_notify(const uint8_t *payload, size_t len)
+{
+    if (s_conn == BLE_HS_CONN_HANDLE_NONE || !s_notify_enabled) {
+        return;                          /* nobody subscribed: drop   */
+    }
+    struct os_mbuf *om = ble_hs_mbuf_from_flat(payload, len);
+    if (om == NULL) {
+        ESP_LOGE(TAG, "notify: no mbuf");
+        return;
+    }
+    ble_gatts_notify_custom(s_conn, s_ack_val_handle, om);
+}
+
+/* ---- sync_io_t: flash "latest postcard" slot ---------------------------- */
+
+static bool nvs_store(const uint8_t *blob, size_t len, uint32_t seq)
+{
+    nvs_handle_t h;
+    if (nvs_open("mochi", NVS_READWRITE, &h) != ESP_OK) {
+        return false;
+    }
+    bool ok = nvs_set_blob(h, "card", blob, len) == ESP_OK &&
+              nvs_set_u32(h, "seq", seq) == ESP_OK &&
+              nvs_commit(h) == ESP_OK;
+    nvs_close(h);
+    return ok;
+}
+
+static void port_flash_store(const uint8_t *blob, size_t len, uint32_t seq)
+{
+#if CONFIG_MOCHI_FAULT_NVS_ONCE
+    if (!s_fault_done) {
+        s_fault_done = true;
+        ESP_LOGW(TAG, "FAULT-TC023: first flash_store after boot fails");
+        sync_flash_commit(s_sync, false);
+        return;
+    }
+#endif
+    bool ok = nvs_store(blob, len, seq);
+    if (!ok) {
+        ESP_LOGE(TAG, "flash_store failed (len=%u seq=%lu)",
+                 (unsigned)len, (unsigned long)seq);
+    }
+    sync_flash_commit(s_sync, ok);
+}
+
+bool mochi_ble_load_stored(uint8_t *buf, size_t *len, uint32_t *seq)
+{
+    if (buf == NULL || len == NULL || seq == NULL) {
+        return false;
+    }
+    nvs_handle_t h;
+    if (nvs_open("mochi", NVS_READONLY, &h) != ESP_OK) {
+        return false;
+    }
+    bool ok = nvs_get_blob(h, "card", buf, len) == ESP_OK &&
+              nvs_get_u32(h, "seq", seq) == ESP_OK;
+    nvs_close(h);
+    if (ok && *len <= SYNC_CARD_MAX) {
+        return true;
+    }
+    return false;
+}
+
+/* ---- GATT access callbacks ----------------------------------------------- */
+
+static int chr_card_access(uint16_t conn_handle, uint16_t attr_handle,
+                           struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    if (s_sync == NULL) {
+        return BLE_ATT_ERR_UNLIKELY;
+    }
+    if (ctxt->op != BLE_GATT_ACCESS_OP_WRITE_CHR) {
+        return BLE_ATT_ERR_READ_NOT_PERMITTED;
+    }
+    uint16_t om_len = OS_MBUF_PKTLEN(ctxt->om);
+    if (ble_hs_mbuf_pullup(ctxt->om, om_len) != 0) {
+        return BLE_ATT_ERR_INSUFFICIENT_RES;
+    }
+    /* logic layer validates (G-01/G-04/ver) and notifies the ACK itself */
+    sync_write_card(s_sync, ctxt->om->om_data, om_len);
+    return 0;
+}
+
+static int chr_ack_access(uint16_t conn_handle, uint16_t attr_handle,
+                          struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    (void)ctxt;
+    return BLE_ATT_ERR_READ_NOT_PERMITTED;   /* notify only */
+}
+
+static int chr_info_access(uint16_t conn_handle, uint16_t attr_handle,
+                           struct ble_gatt_access_ctxt *ctxt, void *arg)
+{
+    (void)conn_handle;
+    (void)attr_handle;
+    (void)arg;
+    if (s_sync == NULL || ctxt->op != BLE_GATT_ACCESS_OP_READ_CHR) {
+        return BLE_ATT_ERR_READ_NOT_PERMITTED;
+    }
+    uint8_t info[SYNC_INFO_LEN];
+    size_t n = sync_read_info(s_sync, info, sizeof(info));
+    return os_mbuf_append(ctxt->om, info, n) == 0 ? 0
+                                                  : BLE_ATT_ERR_INSUFFICIENT_RES;
+}
+
+/* NimBLE allows designated initializers inside a const array literal
+ * (the canonical gatt_svr example pattern). */
+static const struct ble_gatt_svc_def g_svcs[] = {
+    {
+        .type = BLE_GATT_SVC_TYPE_PRIMARY,
+        .uuid = &g_svc_uuid.u,
+        .characteristics = (struct ble_gatt_chr_def[]) {
+            {
+                .uuid = &g_card_uuid.u,
+                .access_cb = chr_card_access,
+                .flags = BLE_GATT_CHR_F_WRITE,
+                .val_handle = &s_card_val_handle,
+            },
+            {
+                .uuid = &g_ack_uuid.u,
+                .access_cb = chr_ack_access,
+                .flags = BLE_GATT_CHR_F_NOTIFY,
+                .val_handle = &s_ack_val_handle,
+            },
+            {
+                .uuid = &g_info_uuid.u,
+                .access_cb = chr_info_access,
+                .flags = BLE_GATT_CHR_F_READ,
+            },
+            { 0 }, /* no more characteristics */
+        },
+    },
+    { 0 },    /* no more services */
+};
+
+/* ---- GAP events --------------------------------------------------------- */
+
+static int gap_event_cb(struct ble_gap_event *event, void *arg)
+{
+    (void)arg;
+    switch (event->type) {
+    case BLE_GAP_EVENT_CONNECT:
+        if (event->connect.status == 0) {
+            s_conn = event->connect.conn_handle;
+            s_notify_enabled = false;
+            ESP_LOGI(TAG, "central connected (conn=%u)",
+                     (unsigned)s_conn);
+        } else {
+            ESP_LOGW(TAG, "connect failed status=%d",
+                     event->connect.status);
+            s_conn = BLE_HS_CONN_HANDLE_NONE;
+            if (s_sync != NULL && s_sync->advertising) {
+                port_adv_start();      /* window still open: re-advertise */
+            }
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_DISCONNECT:
+        ESP_LOGI(TAG, "central disconnected (conn=%u reason=%d)",
+                 (unsigned)event->disconnect.conn.conn_handle,
+                 event->disconnect.reason);
+        s_conn = BLE_HS_CONN_HANDLE_NONE;
+        s_notify_enabled = false;
+        if (s_sync != NULL && s_sync->advertising) {
+            port_adv_start();          /* window still open: re-advertise */
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_SUBSCRIBE:
+        if (event->subscribe.chr_val_handle == s_ack_val_handle) {
+            s_notify_enabled = event->subscribe.cur_notify != 0;
+            ESP_LOGI(TAG, "ACK notify %s",
+                     s_notify_enabled ? "subscribed" : "unsubscribed");
+        }
+        return 0;
+
+    case BLE_GAP_EVENT_MTU:
+        ESP_LOGI(TAG, "MTU updated: %u",
+                 (unsigned)event->mtu.value);
+        return 0;
+
+    default:
+        return 0;
+    }
+}
+
+/* ---- host lifecycle ------------------------------------------------------- */
+
+static void on_hs_sync(void)
+{
+    /* Boot does NOT advertise by design: the sync window opens only when
+     * the device is woken from A (sync_start_window from main.c). The
+     * "controller reset / stop advertising" log around this point is
+     * normal NimBLE host-reset noise, not an error. */
+    int rc = ble_att_set_preferred_mtu(247);
+    if (rc != 0) {
+        ESP_LOGW(TAG, "preferred MTU set rc=%d", rc);
+    }
+}
+
+static void host_task(void *param)
+{
+    (void)param;
+    nimble_port_run();                 /* returns on nimble_port_stop   */
+    nimble_port_freertos_deinit();
+}
+
+const sync_io_t *mochi_ble_io(void)
+{
+    static const sync_io_t io = {
+        .adv_start = port_adv_start,
+        .adv_stop = port_adv_stop,
+        .notify = port_notify,
+        .flash_store = port_flash_store,
+    };
+    return &io;
+}
+
+esp_err_t mochi_ble_start(sync_ctx_t *sync)
+{
+    if (sync == NULL) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    s_sync = sync;
+    s_fault_done = false;
+    s_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_notify_enabled = false;
+
+    esp_err_t err = nimble_port_init();
+    if (err != ESP_OK) {
+        ESP_LOGE(TAG, "nimble_port_init failed: %s", esp_err_to_name(err));
+        return err;
+    }
+
+    /* advertising name: Mochi-XXXX, XXXX = last two address bytes hex */
+    uint8_t addr[6] = { 0 };
+    if (ble_hs_util_ensure_addr(0) == 0 &&
+        ble_hs_id_copy_addr(BLE_ADDR_PUBLIC, addr, NULL) == 0) {
+        snprintf(s_adv_name, sizeof(s_adv_name), "Mochi-%02X%02X",
+                 addr[4], addr[5]);
+    } else {
+        snprintf(s_adv_name, sizeof(s_adv_name), "Mochi-0000");
+    }
+
+    struct ble_hs_adv_fields fields;
+    memset(&fields, 0, sizeof(fields));
+    fields.flags = BLE_HS_ADV_F_DISC_GEN | BLE_HS_ADV_F_BREDR_UNSUP;
+    int rc = ble_gap_adv_set_fields(&fields);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "adv_set_fields rc=%d", rc);
+    }
+    /* name goes in the scan response so adv payload stays small */
+    struct ble_hs_adv_fields rsp;
+    memset(&rsp, 0, sizeof(rsp));
+    rsp.name = (const uint8_t *)s_adv_name;
+    rsp.name_len = (uint8_t)strlen(s_adv_name);
+    rsp.name_is_complete = 1;
+    rc = ble_gap_adv_set_fields(&rsp);
+    if (rc != 0) {
+        ESP_LOGE(TAG, "scan rsp fields rc=%d", rc);
+    }
+
+    rc = ble_gatts_count_cfg(g_svcs);
+    if (rc == 0) {
+        rc = ble_gatts_add_svcs(g_svcs);
+    }
+    if (rc != 0) {
+        ESP_LOGE(TAG, "gatt svc register rc=%d", rc);
+        return ESP_FAIL;
+    }
+
+    ble_hs_cfg.sync_cb = on_hs_sync;
+    ble_svc_gap_device_name_set(s_adv_name);
+
+    nimble_port_freertos_init(host_task);
+    ESP_LOGI(TAG, "Card Sync v1.1 peripheral ready (%s)", s_adv_name);
+    return ESP_OK;
+}
+
+void mochi_ble_pump(void)
+{
+    /* Nothing to pump: NimBLE runs on its own host task; the sync logic
+     * is driven from the app task via sync_tick. Kept for the app-task
+     * call site so future deferred work has a landing place. */
+}

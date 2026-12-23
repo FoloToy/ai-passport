@@ -1,279 +1,262 @@
-// main/main.c —— FoloToy AI Passport BSP 驱动参考示例:初始化 + 菜单 + 按键分发。
+// main.c - Mochi companion: card shell + face + BLE card sync.
 //
-// 按键语义(全局统一):
-//   上/下 短按   菜单中=移动选中项;演示页中=该页自定义
-//   确定  短按   菜单中=进入选中项;演示页中=该页自定义
-//   确定  长按   演示页中=返回菜单(由本文件统一拦截)
-#include "bsp_i2c.h"
-#include "bsp_display.h"
-#include "bsp_button.h"
-#include "bsp_audio.h"
-#include "bsp_battery.h"
-#include "bsp_pins.h"      // 错误日志里要打印 BSP_LCD_* 引脚号
-#include "demo.h"
-#include "demo_navigation.h"
-#include "key_guard.h"
-#include "ui_pixel.h"
-#include "lvgl.h"
+// Derivative application for the FoloToy AI Passport (ESP32-C3, ESP-IDF
+// 5.5.3). All UI screens, navigation and interactions are original to this
+// app (per the mandatory UI redesign rule); the baseline demo test shell was
+// removed with main/demo.h.
+//
+// Architecture (sprint1_firmware logic layer, host-tested):
+//   power.c        backlight/panel policy (wake: panel first, then light)
+//   state_machine  C face -> B cards -> A away, timers from last keypress
+//   card_shell     card stack, edge reveal, no rotation
+//   face_anim      NORMAL/BLINK/HAPPY with deterministic blink schedule
+//   card_format    card v1 TLV codec (BLE + flash)
+//   ble_card_sync  Card Sync v1.1 peripheral logic (NimBLE port: app_ble.c)
+//
+// FreeRTOS layout: one 50 ms app task owns all logic-layer contexts; the BSP
+// button callback and NimBLE GATT callbacks only enqueue events.
+#include "app_render.h"
+#if CONFIG_MOCHI_DEBUG_DUMP
+#include "capture_port.h"   /* visual loop L1: MODP streaming port */
+#endif
+#include "ble_card_sync.h"
+#include "bsp.h"                 /* fw logic layer (main/fw/include)      */
+#include "bsp_battery.h"         /* repo BSP: CW2017 fuel gauge           */
+#include "app_button.h"         /* repo key adapter, fw types only      */
+#include "bsp_display.h"        /* repo BSP: ST7789 + backlight          */
+#include "card_format.h"
+#include "card_shell.h"
+#include "face_anim.h"
+#include "power.h"
+#include "state_machine.h"
+
 #include "esp_log.h"
-#include "esp_sleep.h"
 #include "esp_timer.h"
+#include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
-#include "freertos/queue.h"
 #include "freertos/task.h"
 
-static const char *TAG = "main";
+/* app_ble.c */
+const sync_io_t *mochi_ble_io(void);
+esp_err_t mochi_ble_start(sync_ctx_t *sync);
+void mochi_ble_pump(void);
+bool mochi_ble_connected(void);
+bool mochi_ble_load_stored(uint8_t *buf, size_t *len, uint32_t *seq);
 
-static const demo_entry_t DEMOS[] = {
-    { .name = "Display", .enter = demo_display_enter, .exit = demo_display_exit,
-      .key = demo_display_key },
-    { .name = "Button", .enter = demo_button_enter, .exit = demo_button_exit,
-      .key = demo_button_key },
-    { .name = "Audio", .enter = demo_audio_enter, .exit = demo_audio_exit,
-      .key = demo_audio_key, .start = demo_audio_start, .stop = demo_audio_stop },
-    { .name = "Battery", .enter = demo_battery_enter, .exit = demo_battery_exit,
-      .key = demo_battery_key },
-    { .name = "Wi-Fi", .enter = demo_wifi_enter, .exit = demo_wifi_exit,
-      .key = demo_wifi_key, .start = demo_wifi_start, .stop = demo_wifi_stop },
-    { .name = "BLE", .enter = demo_ble_enter, .exit = demo_ble_exit,
-      .key = demo_ble_key, .start = demo_ble_start, .stop = demo_ble_stop },
-    { .name = "Low Power", .enter = demo_low_power_enter, .exit = demo_low_power_exit,
-      .key = demo_low_power_key, .start = demo_low_power_start, .stop = demo_low_power_stop },
-};
-#define DEMO_COUNT (sizeof(DEMOS) / sizeof(DEMOS[0]))
-#define INPUT_QUEUE_DEPTH 8
+static const char *TAG = "mochi";
 
-typedef struct {
-    bsp_btn_t btn;
-    bsp_btn_ev_t event;
-} input_event_t;
+/* app_button.h plain ids must match the frozen fw bsp_btn_t enum */
+_Static_assert((int)BSP_BTN_NONE  == PORT_BTN_NONE,  "btn id drift");
+_Static_assert((int)BSP_BTN_LEFT  == PORT_BTN_LEFT,  "btn id drift");
+_Static_assert((int)BSP_BTN_RIGHT == PORT_BTN_RIGHT, "btn id drift");
+_Static_assert((int)BSP_BTN_OK   == PORT_BTN_OK,    "btn id drift");
+_Static_assert((int)BSP_BTN_BACK == PORT_BTN_BACK,  "btn id drift");
 
-// 各外设初始化结果:失败的项在菜单里标 [FAIL] 且不允许进入。
-static bool s_ok[DEMO_COUNT];
+#define LOOP_MS       50u
+#define BATTERY_EVERY_MS 1000u
 
-static lv_obj_t *s_menu_scr;
-static lv_obj_t *s_cards[DEMO_COUNT];
-static lv_obj_t *s_rows[DEMO_COUNT];
-static lv_obj_t *s_mascot;
-static demo_navigation_t s_navigation;
-static QueueHandle_t s_input_queue;
-static TaskHandle_t s_input_task;
-static volatile bool s_input_ready;
+static sm_ctx_t    s_sm;
+static face_ctx_t  s_face;
+static card_shell_t s_cs;
+static sync_ctx_t  s_sync;
+static shell_content_t s_content;
+static bool s_cs_inited;
+static fw_state_t s_last_state = ST_C_BRIGHT;
+static bool s_face_dirty = true;
+static bool s_shell_dirty = true;
+static bool s_last_entered;
 
-static void menu_refresh(void) {
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        lv_label_set_text_fmt(s_rows[i], "%s%s",
-                              DEMOS[i].name,
-                              s_ok[i] ? "" : "  [FAIL]");
-        ui_pixel_set_selected(s_cards[i], i == s_navigation.selected, s_ok[i]);
-        lv_obj_set_style_text_color(s_rows[i],
-            s_ok[i] ? lv_color_hex(UI_INK) : lv_color_hex(0x7A2020), 0);
-    }
-}
-
-static void menu_build(void) {
-    s_menu_scr = ui_pixel_screen_create("FoloToy");
-
-    for (size_t i = 0; i < DEMO_COUNT; i++) {
-        int x = 11 + (int)(i % 2) * 112;
-        int y = 52 + (int)(i / 2) * 47;
-        s_cards[i] = ui_pixel_panel_create(s_menu_scr, x, y, 102, 40, UI_PAPER);
-        s_rows[i] = lv_label_create(s_cards[i]);
-        lv_obj_set_style_text_font(s_rows[i], &lv_font_montserrat_14, 0);
-        lv_obj_set_style_text_align(s_rows[i], LV_TEXT_ALIGN_CENTER, 0);
-        lv_obj_center(s_rows[i]);
-    }
-
-    s_mascot = ui_pixel_mascot_create(s_menu_scr, 101, 242);
-
-    menu_refresh();
-    lv_screen_load(s_menu_scr);
-}
-
-static void enter_menu(void) {
-    menu_build();
-}
-
-static demo_nav_input_t navigation_input(bsp_btn_t btn, bsp_btn_ev_t event) {
-    if (event == BSP_BTN_LONG && btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_LONG;
-    if (event != BSP_BTN_CLICK) return DEMO_NAV_INPUT_OTHER;
-    if (btn == BSP_BTN_UP) return DEMO_NAV_INPUT_UP_CLICK;
-    if (btn == BSP_BTN_DOWN) return DEMO_NAV_INPUT_DOWN_CLICK;
-    if (btn == BSP_BTN_OK) return DEMO_NAV_INPUT_OK_CLICK;
-    return DEMO_NAV_INPUT_OTHER;
-}
-
-static void process_input(const input_event_t *input) {
-    demo_nav_input_t nav_input = navigation_input(input->btn, input->event);
-
-    if (s_navigation.active >= 0) {
-        demo_nav_result_t result = demo_navigation_handle(&s_navigation, nav_input, true);
-        const demo_entry_t *demo = &DEMOS[result.index];
-        if (result.action == DEMO_NAV_ACTION_EXIT) {
-            esp_err_t e = demo->stop ? demo->stop() : ESP_OK;
-            if (e != ESP_OK) {
-                ESP_LOGE(TAG, "%s 页面停止失败: %s", demo->name, esp_err_to_name(e));
-                return;
-            }
-            if (!bsp_lvgl_lock(500)) return;
-            demo->exit();
-            demo_navigation_complete_exit(&s_navigation);
-            enter_menu();
-            bsp_lvgl_unlock();
-        } else if (result.action == DEMO_NAV_ACTION_FORWARD) {
-            demo->key(input->btn, input->event);
-        }
+static void handle_button(bsp_btn_t fwbtn)
+{
+    if (fwbtn == BSP_BTN_NONE) {
         return;
     }
+    fw_state_t before = sm_state(&s_sm);
 
-    if (nav_input == DEMO_NAV_INPUT_OTHER || nav_input == DEMO_NAV_INPUT_OK_LONG) return;
-    if (!bsp_lvgl_lock(500)) return;
-    demo_nav_result_t result = demo_navigation_handle(
-        &s_navigation, nav_input, s_ok[s_navigation.selected]);
-    if (result.action == DEMO_NAV_ACTION_REFRESH) {
-        menu_refresh();
-        ui_pixel_mascot_jump(s_mascot);
-    } else if (result.action == DEMO_NAV_ACTION_ENTER) {
-        const demo_entry_t *demo = &DEMOS[result.index];
-        ui_pixel_mascot_jump(s_mascot);
-        lv_obj_delete(s_menu_scr);
-        s_menu_scr = NULL;
-        s_mascot = NULL;
-        demo->enter();
-        bsp_lvgl_unlock();
-
-        esp_err_t e = demo->start ? demo->start() : ESP_OK;
-        if (e != ESP_OK) {
-            ESP_LOGE(TAG, "%s 页面启动失败: %s", demo->name, esp_err_to_name(e));
-        }
-        return;
+    if (before == ST_A_OUT) {
+        /* wake: postcard card first, open the 60 s sync window */
+        sync_start_window(&s_sync, SYNC_ADV_WINDOW_MS);
     }
-    bsp_lvgl_unlock();
+    if (before == ST_C_BRIGHT || before == ST_C_DIM) {
+        face_button(&s_face);          /* any key in C -> HAPPY burst */
+    }
+
+    sm_button(&s_sm, fwbtn);
+
+    fw_state_t after = sm_state(&s_sm);
+    if (after == ST_B_SHELL && before != ST_B_SHELL) {
+        if (s_sm.from_a) {
+            cs_init(&s_cs, CARD_POSTCARD);
+        } else if (!s_cs_inited) {
+            cs_init(&s_cs, CARD_PREP);
+        }
+        s_cs_inited = true;
+        s_shell_dirty = true;
+    }
+    if (after == ST_C_BRIGHT || after == ST_C_DIM) {
+        s_face_dirty = true;
+    }
+    if (after == ST_B_SHELL) {
+        cs_button(&s_cs, fwbtn);
+        s_shell_dirty = true;
+    }
 }
 
-static void input_task(void *arg) {
+static void update_postcard_view(void)
+{
+    /* seq moved -> a new card was accepted and committed to NVS */
+    if (s_sync.card_seq != s_content.seq) {
+        card_t c;
+        if (cf_unpack(s_sync.pending_blob, s_sync.pending_len, &c) == 0) {
+            s_content.post = c;
+            s_content.has_postcard = true;
+            s_content.seq = s_sync.card_seq;
+            ESP_LOGI(TAG, "new postcard seq=%lu title=%.16s",
+                     (unsigned long)s_content.seq, c.title);
+        }
+        s_shell_dirty = true;
+    }
+}
+
+static void app_task(void *arg)
+{
     (void)arg;
-    input_event_t input;
+    uint32_t battery_timer = 0;
+
     for (;;) {
-        if (xQueueReceive(s_input_queue, &input, portMAX_DELAY) == pdTRUE) {
-            process_input(&input);
+        int key;
+        while (mochi_button_poll(&key)) {
+            handle_button((bsp_btn_t)key);
         }
-    }
-}
 
-static esp_err_t input_dispatch_init(void) {
-    s_input_queue = xQueueCreate(INPUT_QUEUE_DEPTH, sizeof(input_event_t));
-    if (!s_input_queue) return ESP_ERR_NO_MEM;
-    if (xTaskCreate(input_task, "demo_input", 4096, NULL, 5, &s_input_task) != pdPASS) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-        return ESP_ERR_NO_MEM;
-    }
-    return ESP_OK;
-}
+        mochi_ble_pump();
+        update_postcard_view();
 
-static void input_dispatch_deinit(void) {
-    s_input_ready = false;
-    if (s_input_task) {
-        vTaskDelete(s_input_task);
-        s_input_task = NULL;
-    }
-    if (s_input_queue) {
-        vQueueDelete(s_input_queue);
-        s_input_queue = NULL;
-    }
-}
+        sm_tick(&s_sm, LOOP_MS);
+        sync_set_state(&s_sync, sm_state(&s_sm));
+        sync_tick(&s_sync, LOOP_MS);
 
-// Waking from deep sleep by key reboots the chip while that key is still held: the
-// button component starts a few hundred milliseconds later, registers a press that
-// is already down, and grades it a long press once it has been down for its
-// threshold (500 ms here), so an unintended action fires almost immediately. Drop
-// key actions until that press comes up; the deadline is only a safety net so a
-// stuck key cannot leave the pad dead. The state machine lives in key_guard.h so it
-// can be unit-tested without the rest of the demo.
-#define KEY_GUARD_MAX_US (10LL * 1000 * 1000)
-static key_guard_t s_key_guard;
-
-// button callbacks run on the shared esp_timer task; enqueue only and return immediately.
-static void on_key(bsp_btn_t btn, bsp_btn_ev_t ev, void *user) {
-    (void)user;
-    // Consume the guard before the readiness check: a release can arrive after the
-    // post-init voltage sample but before input dispatch is ready, and dropping it
-    // here would leave the guard armed to swallow the next real press.
-    const bool was_armed = s_key_guard.armed;
-    if (key_guard_consume(&s_key_guard, ev == BSP_BTN_RELEASE, esp_timer_get_time())) {
-        // The release and the deadline both arrive on this task; log the disarm
-        // transition once it happens.
-        if (was_armed && !s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键已松手,按键恢复响应");
+        battery_timer += LOOP_MS;
+        if (battery_timer >= BATTERY_EVERY_MS) {
+            battery_timer = 0;
+            uint8_t b = bsp_battery_pct();
+            if (b != s_content.battery) {
+                s_content.battery = b;
+                s_shell_dirty = true;   /* status card battery line */
+            }
         }
-        return;
+        bool conn = mochi_ble_connected();
+        if (conn != s_content.ble_connected) {
+            s_content.ble_connected = conn;
+            s_shell_dirty = true;
+        }
+        bool syncing = sync_advertising(&s_sync);
+        if (syncing != s_content.syncing) {
+            s_content.syncing = syncing;
+            s_shell_dirty = true;
+        }
+
+        switch (sm_state(&s_sm)) {
+        case ST_C_BRIGHT:
+        case ST_C_DIM:
+            face_tick(&s_face, LOOP_MS);
+            if (s_face_dirty) {
+                render_face(&s_face);
+                s_face_dirty = false;
+            }
+            break;
+        case ST_B_SHELL:
+            cs_tick(&s_cs, LOOP_MS);
+            if (s_shell_dirty || cs_switching(&s_cs) ||
+                s_cs.entered != s_last_entered) {
+                s_content.out = false;
+                render_shell(&s_cs, &s_content);
+                s_last_entered = s_cs.entered;
+                s_shell_dirty = false;
+            }
+            break;
+        case ST_A_OUT:
+            /* screen is DISPOFF; nothing to paint */
+            break;
+        }
+        s_last_state = sm_state(&s_sm);
+
+        vTaskDelay(pdMS_TO_TICKS(LOOP_MS));
     }
-    if (!s_input_ready || !s_input_queue) return;
-    const input_event_t input = { .btn = btn, .event = ev };
-    (void)xQueueSend(s_input_queue, &input, 0);
 }
 
-void app_main(void) {
-    ESP_LOGI(TAG, "FoloToy AI Passport BSP demo 启动");
-    const uint32_t wake_causes = esp_sleep_get_wakeup_causes();
-    if (wake_causes & ~(1u << ESP_SLEEP_WAKEUP_UNDEFINED)) {
-        ESP_LOGI(TAG, "休眠唤醒原因位图: 0x%02x", (unsigned)wake_causes);
-    }
-    // 按键唤醒时,那颗键在整个启动期间还按着。先挡住它的动作(见 on_key)。
-    if (wake_causes & (1u << ESP_SLEEP_WAKEUP_GPIO)) {
-        key_guard_arm(&s_key_guard, esp_timer_get_time(), KEY_GUARD_MAX_US);
-        ESP_LOGI(TAG, "按键唤醒:先屏蔽按键动作,直到那颗键松手");
+void app_main(void)
+{
+    ESP_LOGI(TAG, "mochi boot");
+
+    esp_err_t err = nvs_flash_init();
+    if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
+        ESP_ERROR_CHECK(nvs_flash_erase());
+        ESP_ERROR_CHECK(nvs_flash_init());
     }
 
-    bsp_i2c_init();
-    bsp_i2c_scan();
+#if CONFIG_MOCHI_DEBUG_DUMP
+    /* visual loop: wrap the esp_lcd port with the MODP streaming port so
+     * every boot-scene band is captured (armed; auto-disarms after the
+     * boot scenes when MOCHI_DUMP_ON_BOOT). */
+    render_attach_port(render_port_capture());
+#endif
+    ESP_ERROR_CHECK(bsp_display_init());
+    render_init();
 
-    // 屏幕是本 demo 的 UI 载体,失败就没有菜单可言 —— 打清楚日志后退出,
-    // 不做"串口菜单"降级(那会让本文件复杂一倍,违背参考示例的初衷)。
-    if (bsp_display_init() != ESP_OK || !bsp_lvgl_init()) {
-        ESP_LOGE(TAG, "显示/LVGL 初始化失败,demo 无法继续。"
-                      "检查 SPI 接线(MOSI=%d SCLK=%d CS=%d DC=%d BL=%d)",
-                 BSP_LCD_MOSI, BSP_LCD_SCLK, BSP_LCD_CS, BSP_LCD_DC, BSP_LCD_BL);
-        return;
-    }
-    bsp_display_backlight(100);
-
-    demo_navigation_init(&s_navigation, DEMO_COUNT);
-
-    // 其余外设单项失败不阻塞:菜单里标 [FAIL],其他项照常可测。
-    s_ok[0] = true;                                   // Display 已确认可用
-    esp_err_t input_err = input_dispatch_init();
-    esp_err_t button_err = input_err == ESP_OK
-                         ? bsp_button_init(on_key, NULL)
-                         : ESP_ERR_INVALID_STATE;
-    s_ok[1] = input_err == ESP_OK && button_err == ESP_OK;
-    if (input_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键事件任务创建失败: %s", esp_err_to_name(input_err));
-    } else if (button_err != ESP_OK) {
-        ESP_LOGE(TAG, "按键初始化失败: %s", esp_err_to_name(button_err));
-        input_dispatch_deinit();
-    } else if (s_key_guard.armed) {
-        // 若唤醒键在按键驱动启动前就已松手,组件不会产生 release 事件,守卫会一直
-        // 拦到兜底。初始化完成后按真实电压同步一次:已松手立即撤防。
-        const bool released = bsp_button_read_mv() >= BSP_BTN_MV_RELEASED_MIN;
-        key_guard_sync_released(&s_key_guard, released);
-        if (!s_key_guard.armed) {
-            ESP_LOGI(TAG, "唤醒键在按键驱动启动前已松手,提前撤防");
-        }
-    }
-    s_ok[2] = (bsp_audio_init() == ESP_OK);
-    s_ok[3] = (bsp_battery_init() == ESP_OK);
-    s_ok[4] = true;                                    // 页面内按需初始化并显示错误
-    s_ok[5] = true;
-    s_ok[6] = true;
-
-    if (bsp_lvgl_lock(1000)) {
-        enter_menu();
-        bsp_lvgl_unlock();
-        s_input_ready = true;
+    /* CW2017 fuel gauge; a missing chip only degrades the battery readout */
+    if (bsp_battery_init() != ESP_OK) {
+        ESP_LOGW(TAG, "fuel gauge init failed; battery readout disabled");
     }
 
-    ESP_LOGI(TAG, "就绪:Display=%d Button=%d Audio=%d Battery=%d",
-             s_ok[0], s_ok[1], s_ok[2], s_ok[3]);
+    if (!mochi_button_init()) {
+        ESP_LOGE(TAG, "button init failed; navigation disabled");
+    }
+
+    /* restore the latest postcard from NVS (validated; bad blob ignored) */
+    uint8_t blob[SYNC_CARD_MAX];
+    size_t len = sizeof(blob);
+    uint32_t stored_seq = 0;
+    s_content.has_postcard =
+        mochi_ble_load_stored(blob, &len, &stored_seq) &&
+        cf_unpack(blob, len, &s_content.post) == 0;
+    s_content.seq = stored_seq;
+    s_content.battery = bsp_battery_pct();
+
+    sync_init(&s_sync, mochi_ble_io(), stored_seq);
+    if (mochi_ble_start(&s_sync) != ESP_OK) {
+        ESP_LOGE(TAG, "BLE start failed; sync disabled for this boot");
+    }
+
+    power_io_t pio = {
+        bsp_backlight_set,
+        bsp_panel_on,
+        bsp_panel_off,
+    };
+    power_init(&pio);
+    sm_reset(&s_sm);           /* boot -> C face, lit */
+    face_init(&s_face);
+    s_cs_inited = false;
+    s_face_dirty = true;
+
+#if CONFIG_MOCHI_DEBUG_COLORPAGE
+    /* scene 1: 5-color self-test page (host decoder judges byte swap from
+     * the dump; a photo of the same page judges panel polarity). */
+    render_colorpage();
+#if CONFIG_MOCHI_DEBUG_DUMP
+    capture_end_scene();
+#endif
+#endif
+
+    render_face(&s_face);
+
+#if CONFIG_MOCHI_DUMP_ON_BOOT
+    /* scene 2 closed; boot dump complete, console back to logs only */
+    capture_end_scene();
+    capture_disarm();
+#endif
+
+    if (xTaskCreate(app_task, "mochi_app", 4096, NULL, 5, NULL) != pdPASS) {
+        ESP_LOGE(TAG, "app task creation failed");
+    }
 }

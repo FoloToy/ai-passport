@@ -1,16 +1,24 @@
+# visual loop L1: MODP streaming port exists only in debug-dump builds
+set(MOCHI_EXTRA_SRCS "")
+if(CONFIG_MOCHI_DEBUG_DUMP)
+    list(APPEND MOCHI_EXTRA_SRCS "capture_port.c" "modp_framing.c")
+endif()
+
 idf_component_register(
     SRCS "main.c"
-         "demo_navigation.c"
-         "ui_pixel.c"
-         "ui_pixel_math.c"
-         "demo_display.c"
-         "demo_button.c"
-         "demo_audio.c"
-         "demo_battery.c"
-         "demo_radio.c"
-         "demo_wifi.c"
-         "demo_ble.c"
-         "demo_low_power.c"
-    INCLUDE_DIRS "."
-    REQUIRES bsp bt esp_event esp_hw_support esp_netif esp_timer esp_wifi nvs_flash
+         "app_bsp.c"
+         "app_button.c"
+         "app_ble.c"
+         "app_render.c"
+         "render_port.c"
+         "font_ui.c"
+         "fw/src/power.c"
+         "fw/src/state_machine.c"
+         "fw/src/card_shell.c"
+         "fw/src/card_format.c"
+         "fw/src/face_anim.c"
+         "fw/src/ble_card_sync.c"
+         "${MOCHI_EXTRA_SRCS}"
+    INCLUDE_DIRS "." "fw/include"
+    REQUIRES bsp bt nvs_flash esp_timer esp_event esp_lcd
 )

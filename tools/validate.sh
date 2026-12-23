@@ -99,6 +99,38 @@ run_static_checks() {
             tests/test_key_guard.c -o "${test_dir}/test_key_guard"
         "${test_dir}/test_key_guard"
     fi
+    # direct renderer mock regression (DEF-20261222-LCD-01, TC-RENDER-001..005):
+    # end coords, contiguous stride, panel byte order, DMA reuse, isqrt, error counts.
+    if [[ -f main/render_port.h ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain -Imain/fw/include \
+            -Itests/render_stubs \
+            tests/test_render_port.c main/app_render.c main/font_ui.c \
+            main/fw/src/card_shell.c main/fw/src/face_anim.c \
+            -o "${test_dir}/test_render_port"
+        "${test_dir}/test_render_port"
+    fi
+    # MODP v1 framing golden vectors (visual loop L1): the device packer,
+    # the host decoder and this test must agree byte-for-byte.
+    if [[ -f main/modp_framing.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            tests/test_modp_framing.c main/modp_framing.c \
+            -o "${test_dir}/test_modp_framing"
+        "${test_dir}/test_modp_framing"
+        python3 tools/dump_decode.py --selftest
+    fi
+    # L0 host golden render (visual loop): canonical .raw scenes + PNGs.
+    if [[ -f tests/test_render_golden.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain -Imain/fw/include \
+            -Itests/render_stubs \
+            tests/test_render_golden.c main/app_render.c main/font_ui.c \
+            main/fw/src/card_shell.c main/fw/src/face_anim.c \
+            -o "${test_dir}/test_render_golden"
+        "${test_dir}/test_render_golden" "${repo_root}/build/host-golden"
+        python3 tools/render_png.py --outdir "${repo_root}/build/host-golden" \
+            "${repo_root}/build/host-golden/face_normal.raw" \
+            "${repo_root}/build/host-golden/colorpage.raw" \
+            "${repo_root}/build/host-golden/shell_status.raw"
+    fi
     "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Icomponents/bsp/src \
         tests/test_bsp_display_rounding.c components/bsp/src/bsp_display_rounding.c \
         -o "${test_dir}/test_bsp_display_rounding"
