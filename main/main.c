@@ -13,6 +13,9 @@
 //   card_format    card v1 TLV codec (BLE + flash)
 //   ble_card_sync  Card Sync v1.1 peripheral logic (NimBLE port: app_ble.c)
 //
+// CONFIG_* gates below need the generated Kconfig header.
+#include "sdkconfig.h"
+
 // FreeRTOS layout: one 50 ms app task owns all logic-layer contexts; the BSP
 // button callback and NimBLE GATT callbacks only enqueue events.
 #include "app_render.h"
