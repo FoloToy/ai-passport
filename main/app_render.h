@@ -43,21 +43,21 @@
 #define V1_CARD_FACE       0
 #define V1_CARD_POKEMCP    1
 
-typedef struct { int16_t x, y, w, h; } v1_rect_t;
+typedef struct { int16_t x, y, w, h; } home_rect_t;
 
 typedef struct {
-    v1_rect_t card[2];   /* [V1_CARD_FACE], [V1_CARD_POKEMCP]              */
-    v1_rect_t pill;      /* rail pill on the current (target) card centre  */
-    v1_rect_t dot;       /* rail dot on the other card centre              */
+    home_rect_t card[2];   /* [V1_CARD_FACE], [V1_CARD_POKEMCP]              */
+    home_rect_t pill;      /* rail pill on the current (target) card centre  */
+    home_rect_t dot;       /* rail dot on the other card centre              */
     int8_t    target;    /* card the pill points at (0 Face, 1 PokeMCP)    */
-} v1_home_layout_t;
+} home_layout_t;
 
 /* SPEC AC-08(a): d = round_half_up(128 * e / 180), clamped to 0..180 */
-int16_t v1_anim_d(int e_ms);
+int16_t home_anim_d(int e_ms);
 
 /* SPEC §7.3 home_layout(from, to, e): card heights + rail at elapsed e.
  * from == to (or e >= V1_ANIM_T_MS) is the settled `to` frame. */
-void v1_home_layout(int from, int to, int e_ms, v1_home_layout_t *out);
+void home_layout(int from, int to, int e_ms, home_layout_t *out);
 
 void render_init(void);
 /* Full-frame Home paint at elapsed `e_ms` of the from->to transition;

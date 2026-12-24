@@ -414,7 +414,7 @@ static void icon_handheld(int16_t cx, int16_t cy, int size, uint16_t col)
 
 /* ----------------------------- layout (AC-06/08) ------------------------- */
 
-int16_t v1_anim_d(int e_ms)
+int16_t home_anim_d(int e_ms)
 {
     if (e_ms <= 0) {
         return 0;
@@ -426,9 +426,9 @@ int16_t v1_anim_d(int e_ms)
     return (int16_t)((128 * e_ms + 90) / 180);
 }
 
-void v1_home_layout(int from, int to, int e_ms, v1_home_layout_t *out)
+void home_layout(int from, int to, int e_ms, home_layout_t *out)
 {
-    int d = v1_anim_d(e_ms);
+    int d = home_anim_d(e_ms);
     int h_face;
     if (from == to) {
         h_face = (to == V1_CARD_FACE) ? V1_H_EXP : V1_H_COL;
@@ -441,17 +441,17 @@ void v1_home_layout(int from, int to, int e_ms, v1_home_layout_t *out)
     int other = (to == V1_CARD_FACE) ? V1_CARD_POKEMCP : V1_CARD_FACE;
 
     out->target = (int8_t)to;
-    out->card[V1_CARD_FACE] = (v1_rect_t){ V1_CARD_X, V1_STACK_Y, V1_CARD_W,
+    out->card[V1_CARD_FACE] = (home_rect_t){ V1_CARD_X, V1_STACK_Y, V1_CARD_W,
                                            (int16_t)h_face };
-    out->card[V1_CARD_POKEMCP] = (v1_rect_t){ V1_CARD_X,
+    out->card[V1_CARD_POKEMCP] = (home_rect_t){ V1_CARD_X,
                                               (int16_t)(V1_STACK_Y + h_face + V1_CARD_GAP),
                                               V1_CARD_W, (int16_t)h_poke };
-    const v1_rect_t *t = &out->card[to];
-    const v1_rect_t *o = &out->card[other];
-    out->pill = (v1_rect_t){ V1_RAIL_X,
+    const home_rect_t *t = &out->card[to];
+    const home_rect_t *o = &out->card[other];
+    out->pill = (home_rect_t){ V1_RAIL_X,
                              (int16_t)(t->y + t->h / 2 - V1_PILL_H / 2),
                              V1_RAIL_W, V1_PILL_H };
-    out->dot = (v1_rect_t){ V1_RAIL_X,
+    out->dot = (home_rect_t){ V1_RAIL_X,
                             (int16_t)(o->y + o->h / 2 - V1_DOT / 2),
                             V1_RAIL_W, V1_DOT };
 }
@@ -483,7 +483,7 @@ static void draw_footer(const char *s)
     text_draw(SCREEN_W / 2, V1_FOOTER_Y, s, V1_COL_SAGE, ANCHOR_MT, V1_COL_BG);
 }
 
-static void draw_card(const v1_rect_t *r, int id)
+static void draw_card(const home_rect_t *r, int id)
 {
     uint16_t fill = (id == V1_CARD_FACE) ? V1_COL_FACE : V1_COL_POKE;
     uint16_t tcol = (id == V1_CARD_FACE) ? V1_COL_TILE : V1_COL_INK;
@@ -517,8 +517,8 @@ void render_home(int from, int to, int e_ms, uint8_t battery_pct)
     }
     fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
     draw_status_bar(battery_pct);
-    v1_home_layout_t L;
-    v1_home_layout(from, to, e_ms, &L);
+    home_layout_t L;
+    home_layout(from, to, e_ms, &L);
     draw_card(&L.card[V1_CARD_FACE], V1_CARD_FACE);
     draw_card(&L.card[V1_CARD_POKEMCP], V1_CARD_POKEMCP);
     fill_rr(L.pill.x, L.pill.y, L.pill.w, L.pill.h, 4, V1_COL_ACCENT);

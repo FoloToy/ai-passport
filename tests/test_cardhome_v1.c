@@ -111,24 +111,24 @@ static void write_raw(const char *dir, const char *scene_id)
     fclose(f);
 }
 
-static int rect_eq(const v1_rect_t *r, int x, int y, int w, int h)
+static int rect_eq(const home_rect_t *r, int x, int y, int w, int h)
 {
     return r->x == x && r->y == y && r->w == w && r->h == h;
 }
 
 static void check_layout(void)
 {
-    v1_home_layout_t L;
+    home_layout_t L;
 
     /* AC-08: d values and contract frames */
-    expect(v1_anim_d(0) == 0, "d(0)=0");
-    expect(v1_anim_d(45) == 32, "d(45)=32");
-    expect(v1_anim_d(90) == 64, "d(90)=64");
-    expect(v1_anim_d(135) == 96, "d(135)=96");
-    expect(v1_anim_d(180) == 128, "d(180)=128");
+    expect(home_anim_d(0) == 0, "d(0)=0");
+    expect(home_anim_d(45) == 32, "d(45)=32");
+    expect(home_anim_d(90) == 64, "d(90)=64");
+    expect(home_anim_d(135) == 96, "d(135)=96");
+    expect(home_anim_d(180) == 128, "d(180)=128");
 
     /* AC-06 static Face current */
-    v1_home_layout(0, 0, 180, &L);
+    home_layout(0, 0, 180, &L);
     expect(rect_eq(&L.card[0], 28, 64, 184, 168), "home_face card[0]");
     expect(rect_eq(&L.card[1], 28, 232, 184, 40), "home_face card[1]");
     expect(rect_eq(&L.pill, 222, 126, 8, 44), "home_face pill");
@@ -136,7 +136,7 @@ static void check_layout(void)
     expect(L.target == 0, "home_face target");
 
     /* AC-06 static PokeMCP current */
-    v1_home_layout(1, 1, 180, &L);
+    home_layout(1, 1, 180, &L);
     expect(rect_eq(&L.card[0], 28, 64, 184, 40), "home_pokemcp card[0]");
     expect(rect_eq(&L.card[1], 28, 104, 184, 168), "home_pokemcp card[1]");
     expect(rect_eq(&L.pill, 222, 166, 8, 44), "home_pokemcp pill");
@@ -148,7 +148,7 @@ static void check_layout(void)
     static const int rev[3][2] = { { 72, 136 }, { 104, 104 }, { 136, 72 } };
     static const int es[3] = { 45, 90, 135 };
     for (int i = 0; i < 3; i++) {
-        v1_home_layout(0, 1, es[i], &L);
+        home_layout(0, 1, es[i], &L);
         expect(L.card[0].h == fwd[i][0] && L.card[1].h == fwd[i][1],
                "anim fwd contract frame");
         expect(L.card[1].y == L.card[0].y + L.card[0].h, "anim fwd stack");
@@ -157,7 +157,7 @@ static void check_layout(void)
         expect(L.dot.y + 4 == L.card[0].y + L.card[0].h / 2, "anim fwd dot");
     }
     for (int i = 0; i < 3; i++) {
-        v1_home_layout(1, 0, es[i], &L);
+        home_layout(1, 0, es[i], &L);
         expect(L.card[0].h == rev[i][0] && L.card[1].h == rev[i][1],
                "anim rev contract frame");
         expect(L.target == 0, "anim rev target");
@@ -165,11 +165,11 @@ static void check_layout(void)
         expect(L.dot.y + 4 == L.card[1].y + L.card[1].h / 2, "anim rev dot");
     }
     /* settled at e=180 in both directions, and heights always sum to 208 */
-    v1_home_layout(0, 1, 180, &L);
+    home_layout(0, 1, 180, &L);
     expect(L.card[0].h == 40 && L.card[1].h == 168, "anim fwd settled");
 
     /* visibility thresholds: h=87 no sub, h=88 sub; h=121 no hint, h=122 hint */
-    v1_home_layout(0, 1, 90, &L);
+    home_layout(0, 1, 90, &L);
     expect(L.card[0].h + L.card[1].h == V1_STACK_H, "stack height 208");
 }
 
