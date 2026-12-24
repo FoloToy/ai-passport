@@ -33,6 +33,7 @@
 #include "state_machine.h"       /* fw_state_t for the BLE ACK byte 1      */
 
 #include "esp_log.h"
+#include "esp_system.h"          /* esp_get_free_heap_size() (AC-19)       */
 #include "esp_timer.h"
 #include "nvs.h"
 #include "nvs_flash.h"
@@ -163,6 +164,61 @@ static ch_event_t map_key(int port_btn)
     }
 }
 
+/* ------------- AC-19 measurement lines (SPEC §7.4, v0.6.2) -------------- */
+/* Release variant only (`CONFIG_MOCHI_DEBUG_DUMP=n`); the debug variant's
+ * console bytes and MODP capture stream stay unchanged.  `ms` wraps only
+ * render_home() (every band is drawn and flush_wait'ed inside it), so no
+ * log I/O is inside the measurement.  Intermediate-frame timings are kept
+ * in RAM and printed after the `ui: commit` line (SPEC §7.4 line-order). */
+#if !CONFIG_MOCHI_DEBUG_DUMP
+static struct {
+    const char *dir;        /* "fwd" | "rev" */
+    uint16_t e;
+    uint32_t ms;
+} s_perf_anim[CH_ANIM_FRAMES];
+static uint8_t  s_perf_anim_n;
+static uint32_t s_heap_pre_ui;
+static uint32_t s_heap_post_ui;
+
+static uint32_t perf_us_to_ms(int64_t us)
+{
+    return (uint32_t)((us + 500) / 1000);
+}
+
+static void perf_frame_home(int from, int to, int e, uint32_t ms)
+{
+    if (from != to && e < V1_ANIM_T_MS) {
+        if (s_perf_anim_n < CH_ANIM_FRAMES) {
+            s_perf_anim[s_perf_anim_n].dir = (to > from) ? "fwd" : "rev";
+            s_perf_anim[s_perf_anim_n].e = (uint16_t)e;
+            s_perf_anim[s_perf_anim_n].ms = ms;
+            s_perf_anim_n++;
+        }
+        return;
+    }
+    for (uint8_t i = 0; i < s_perf_anim_n; i++) {
+        ESP_LOGI(TAG, "perf: frame kind=anim dir=%s e=%u ms=%u",
+                 s_perf_anim[i].dir, (unsigned)s_perf_anim[i].e,
+                 (unsigned)s_perf_anim[i].ms);
+    }
+    s_perf_anim_n = 0;
+    ESP_LOGI(TAG, "perf: frame kind=home ms=%u", (unsigned)ms);
+}
+#endif /* !CONFIG_MOCHI_DEBUG_DUMP */
+
+/* Home frame paint with the battery level; release variant times it. */
+static void render_home_batt(int from, int to, int e)
+{
+#if !CONFIG_MOCHI_DEBUG_DUMP
+    int64_t t0 = esp_timer_get_time();
+    render_home(from, to, e, s_battery_pct);
+    int64_t t1 = esp_timer_get_time();
+    perf_frame_home(from, to, e, perf_us_to_ms(t1 - t0));
+#else
+    render_home(from, to, e, s_battery_pct);
+#endif
+}
+
 static void apply_out(const ch_out_t *out)
 {
     if (out->power_set) {
@@ -174,8 +230,7 @@ static void apply_out(const ch_out_t *out)
     }
     switch (out->render.kind) {
     case CH_RENDER_HOME:
-        render_home(out->render.from, out->render.to, out->render.e,
-                    s_battery_pct);
+        render_home_batt(out->render.from, out->render.to, out->render.e);
         break;
     case CH_RENDER_FACE_CARD:
         render_face_card();
@@ -347,7 +402,7 @@ static void app_task(void *arg)
                 s_battery_pct = b;
                 if (s_ctx.state == CH_ST_HOME_FACE ||
                     s_ctx.state == CH_ST_HOME_POKEMCP) {
-                    render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS, s_battery_pct);
+                    render_home_batt(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS);
                 }
             }
         }
@@ -383,7 +438,13 @@ void app_main(void)
     capture_disarm();
 #endif
 #endif
+#if !CONFIG_MOCHI_DEBUG_DUMP
+    s_heap_pre_ui = (uint32_t)esp_get_free_heap_size();   /* SPEC §7.4 pre_ui  */
+#endif
     render_init();
+#if !CONFIG_MOCHI_DEBUG_DUMP
+    s_heap_post_ui = (uint32_t)esp_get_free_heap_size();  /* SPEC §7.4 post_ui */
+#endif
 
     /* CW2017 fuel gauge; a missing chip only degrades the battery readout */
     if (bsp_battery_init() != ESP_OK) {
@@ -427,6 +488,11 @@ void app_main(void)
     ch_out_t boot_out;
     ch_boot(&s_ctx, reason, sel, now_ms(), &boot_out);
     apply_out(&boot_out);            /* first Home render = v1_boot_home */
+#if !CONFIG_MOCHI_DEBUG_DUMP
+    /* SPEC §7.4: both heap lines after the boot first HOME frame (pre first) */
+    ESP_LOGI(TAG, "heap: stage=pre_ui free=%u", (unsigned)s_heap_pre_ui);
+    ESP_LOGI(TAG, "heap: stage=post_ui free=%u", (unsigned)s_heap_post_ui);
+#endif
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
     capture_end_scene();             /* close v1_boot_home */
