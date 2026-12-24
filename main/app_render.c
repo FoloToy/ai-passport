@@ -1,4 +1,4 @@
-// app_render.c - CARDHOME-V1 direct renderer (SPEC v0.5).
+// app_render.c - CARDHOME-V1.1 direct renderer (SPEC v1.1).
 //
 // Everything is painted through an injectable render_port (render_port.h):
 // the device port wraps esp_lcd_panel_draw_bitmap, host tests drive the
@@ -12,6 +12,11 @@
 // Text goes through font_ui_compose(): each text line fills only its own
 // horizontal window with the flat colour behind it, composes the glyphs of
 // one 8-row band and issues one draw per band that got ink.
+//
+// V1.1 partial redraw (SPEC v1.1 §7.8): render_home_partial() composes the
+// dirty 8-row bands into the same s_band buffer through the same primitives
+// (s_band_y >= 0 switches every primitive from "draw" to "write the band")
+// and flushes each band with one draw + flush_wait. No second framebuffer.
 #include "app_render.h"
 
 #include "font_ui.h"
@@ -27,10 +32,20 @@ static const char *TAG = "render";
 #define TEXT_CELL_H  16     /* glyph cell rows y..y+15 */
 #define SCREEN_W     240
 #define SCREEN_H     320
+#define N_BANDS      (SCREEN_H / BAND_ROWS)     /* 40 dirty bands */
 
 static uint16_t s_band[SCREEN_W * BAND_ROWS];   /* 240*8*2 = 3.75 KB */
 static const render_port_t *s_port;             /* mock-injectable surface */
 static uint32_t s_draw_err;                     /* failed draw / flush timeouts */
+
+/* ---- band-compose partial redraw state (SPEC v1.1 §7.8; AC-17 ③) ------- */
+static int16_t s_band_y = -1;                   /* >=0: compose into s_band */
+static uint8_t s_dirty[(N_BANDS + 7) / 8];      /* dirty band mask (5 B)    */
+static struct {
+    home_layout_t layout;       /* geometry of the last painted HOME frame  */
+    uint8_t       battery;      /* battery pct of that frame                */
+    uint8_t       valid;        /* 1: a HOME frame is on the panel          */
+} s_prev;
 
 void render_attach_port(const render_port_t *port)
 {
@@ -59,6 +74,21 @@ static void fill_rows(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t col)
         return;
     }
     uint16_t wire = wire_of(col);
+    if (s_band_y >= 0) {
+        /* band-compose: write the rows inside the band, no draw yet */
+        int16_t y0 = (y > s_band_y) ? y : s_band_y;
+        int16_t y1 = (int16_t)(y + h);
+        if (y1 > s_band_y + BAND_ROWS) {
+            y1 = (int16_t)(s_band_y + BAND_ROWS);
+        }
+        for (int16_t r = y0; r < y1; r++) {
+            uint16_t *dst = &s_band[(r - s_band_y) * SCREEN_W + x];
+            for (int16_t i = 0; i < w; i++) {
+                dst[i] = wire;
+            }
+        }
+        return;
+    }
     for (int16_t yy = 0; yy < h; yy += BAND_ROWS) {
         int16_t rows = (h - yy < BAND_ROWS) ? (int16_t)(h - yy) : BAND_ROWS;
         /* draw_bitmap wants w*rows CONTIGUOUS pixels (w*rows <= 240*8). */
@@ -171,6 +201,20 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
     int16_t bw = (int16_t)(bx1 - bx);
     uint16_t wbg = wire_of(bg);
     uint16_t wcol = wire_of(col);
+    if (s_band_y >= 0) {
+        /* band-compose: only the band this text line touches */
+        if (y + TEXT_CELL_H <= s_band_y || y >= s_band_y + BAND_ROWS) {
+            return;
+        }
+        for (int16_t r = 0; r < BAND_ROWS; r++) {
+            for (int16_t i = 0; i < bw; i++) {
+                s_band[r * SCREEN_W + bx + i] = wbg;
+            }
+        }
+        (void)font_ui_compose(pen, y, s, wcol, s_band, 0, s_band_y, SCREEN_W,
+                              BAND_ROWS);
+        return;
+    }
     for (int16_t by = (int16_t)(y & ~7); by < y + TEXT_CELL_H;
          by = (int16_t)(by + BAND_ROWS)) {
         if (by < 0 || by + BAND_ROWS > SCREEN_H) {
@@ -209,6 +253,7 @@ void render_init(void)
         return;
     }
     s_draw_err = 0;
+    s_prev.valid = 0;                            /* panel no longer shows HOME */
     fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
 }
 
@@ -217,6 +262,7 @@ void render_init(void)
  * are invisible pre-SPI and stay with the L2 photo check. */
 void render_colorpage(void)
 {
+    s_prev.valid = 0;
     fill_rect(0,   0, SCREEN_W, 64, 0xF800u);   /* red   */
     fill_rect(0,  64, SCREEN_W, 64, 0x07E0u);   /* green */
     fill_rect(0, 128, SCREEN_W, 64, 0x001Fu);   /* blue  */
@@ -464,7 +510,7 @@ static void draw_status_bar(uint8_t pct)
     if (pct > 100u) {
         pct = 100u;
     }
-    text_draw(16, V1_STATUS_Y, "MOCHI", V1_COL_INK, ANCHOR_LT, V1_COL_BG);
+    /* R1 (SPEC v1.1 §5): no left status label; the left side stays blank */
     char buf[8];
     snprintf(buf, sizeof(buf), "%u%%", (unsigned)pct);
     text_draw(190, V1_STATUS_Y, buf, V1_COL_INK, ANCHOR_RT, V1_COL_BG);
@@ -510,20 +556,113 @@ static void draw_card(const home_rect_t *r, int id)
     }
 }
 
+/* One Home frame, full or band-restricted: the same primitives in the same
+ * order (s_band_y >= 0 makes them write into s_band instead of drawing). */
+static void home_paint(const home_layout_t *L, uint8_t battery_pct)
+{
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
+    draw_status_bar(battery_pct);
+    draw_card(&L->card[V1_CARD_FACE], V1_CARD_FACE);
+    draw_card(&L->card[V1_CARD_POKEMCP], V1_CARD_POKEMCP);
+    fill_rr(L->pill.x, L->pill.y, L->pill.w, L->pill.h, 4, V1_COL_ACCENT);
+    fill_rr(L->dot.x, L->dot.y, L->dot.w, L->dot.h, 4, V1_COL_SAGE);
+    draw_footer("UP/DOWN 切換  OK 確認");
+}
+
 void render_home(int from, int to, int e_ms, uint8_t battery_pct)
 {
     if (s_port == NULL) {
         return;
     }
-    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
-    draw_status_bar(battery_pct);
     home_layout_t L;
     home_layout(from, to, e_ms, &L);
-    draw_card(&L.card[V1_CARD_FACE], V1_CARD_FACE);
-    draw_card(&L.card[V1_CARD_POKEMCP], V1_CARD_POKEMCP);
-    fill_rr(L.pill.x, L.pill.y, L.pill.w, L.pill.h, 4, V1_COL_ACCENT);
-    fill_rr(L.dot.x, L.dot.y, L.dot.w, L.dot.h, 4, V1_COL_SAGE);
-    draw_footer("UP/DOWN 切換  OK 確認");
+    s_band_y = -1;
+    home_paint(&L, battery_pct);
+    s_prev.layout = L;               /* the panel now shows this HOME frame */
+    s_prev.battery = battery_pct;
+    s_prev.valid = 1;
+}
+
+/* ------------------- band-compose partial redraw (§7.8) ------------------ */
+
+/* mark every band that rows [y, y+h) touch */
+static void dirty_mark_rows(int16_t y, int16_t h)
+{
+    if (h <= 0) {
+        return;
+    }
+    int16_t y0 = (y < 0) ? 0 : y;
+    int16_t y1 = (int16_t)(y + h);
+    if (y1 > SCREEN_H) {
+        y1 = SCREEN_H;
+    }
+    for (int16_t r = y0; r < y1; r++) {
+        int b = r / BAND_ROWS;
+        s_dirty[b >> 3] |= (uint8_t)(1u << (b & 7));
+    }
+}
+
+/* Conservative dirty bands of one Home layout: every element whose position
+ * or size follows the layout (card fill, tile + icon, title / sub / hint
+ * text rows, rail pill, rail dot). Superset of the pixels that can move. */
+static void dirty_mark_layout(const home_layout_t *L)
+{
+    for (int c = 0; c < 2; c++) {
+        const home_rect_t *r = &L->card[c];
+        dirty_mark_rows(r->y, r->h);
+        dirty_mark_rows((int16_t)(r->y + V1_TILE_DY), V1_TILE);
+        dirty_mark_rows((int16_t)(r->y + V1_TITLE_DY), TEXT_CELL_H);
+        if (r->h >= V1_SUB_DY + TEXT_CELL_H) {
+            dirty_mark_rows((int16_t)(r->y + V1_SUB_DY), TEXT_CELL_H);
+        }
+        if (r->h >= V1_HINT_DY + TEXT_CELL_H) {
+            dirty_mark_rows((int16_t)(r->y + V1_HINT_DY), TEXT_CELL_H);
+        }
+    }
+    dirty_mark_rows(L->pill.y, L->pill.h);
+    dirty_mark_rows(L->dot.y, L->dot.h);
+}
+
+void render_home_partial(int from, int to, int e_ms, uint8_t battery_pct)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    if (!s_prev.valid) {
+        render_home(from, to, e_ms, battery_pct);    /* no base frame: full */
+        return;
+    }
+    home_layout_t L;
+    home_layout(from, to, e_ms, &L);
+    memset(s_dirty, 0, sizeof(s_dirty));
+    dirty_mark_layout(&s_prev.layout);
+    dirty_mark_layout(&L);
+    if (battery_pct != s_prev.battery) {
+        /* R9: battery text + icon rows (V1_STATUS_Y .. +TEXT_CELL_H) */
+        dirty_mark_rows(V1_STATUS_Y, TEXT_CELL_H);
+    }
+    for (int b = 0; b < N_BANDS; b++) {
+        if ((s_dirty[b >> 3] & (1u << (b & 7))) == 0u) {
+            continue;
+        }
+        int16_t by = (int16_t)(b * BAND_ROWS);
+        s_band_y = by;                               /* compose this band */
+        home_paint(&L, battery_pct);
+        s_band_y = -1;
+        if (!s_port->draw(s_port->ctx, 0, by, SCREEN_W,
+                          (int16_t)(by + BAND_ROWS), s_band)) {
+            s_draw_err++;
+            ESP_LOGE(TAG, "band y=%d draw failed (%lu total)", (int)by,
+                     (unsigned long)s_draw_err);
+            continue;
+        }
+        if (!s_port->flush_wait(s_port->ctx, 100)) {
+            s_draw_err++;
+        }
+    }
+    s_prev.layout = L;
+    s_prev.battery = battery_pct;
+    s_prev.valid = 1;
 }
 
 void render_face_card(void)
@@ -531,6 +670,7 @@ void render_face_card(void)
     if (s_port == NULL) {
         return;
     }
+    s_prev.valid = 0;
     fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
     fill_ellipse(73, 119, 26, 42, V1_COL_INK);
     fill_ellipse(141, 119, 26, 42, V1_COL_INK);
@@ -544,6 +684,7 @@ void render_pokemcp_card(void)
     if (s_port == NULL) {
         return;
     }
+    s_prev.valid = 0;
     fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
     fill_rr(40, 64, 160, 168, 24, V1_COL_POKE);
     fill_rr(84, 84, 72, 72, 18, V1_COL_TILE);

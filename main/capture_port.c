@@ -224,6 +224,11 @@ void capture_end_scene(void)
     sink_account(sink_write(s_frame, n));
 }
 
+void capture_set_armed(bool armed)
+{
+    s_armed = armed;
+}
+
 void capture_disarm(void)
 {
     s_armed = false;

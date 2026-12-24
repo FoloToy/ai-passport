@@ -11,8 +11,8 @@
 //   app_render.c   V1 renderer (BONE-GRAPHITE palette, geometry C,
 //                  animation contract A frames, 8-row band text compose)
 //   cardhome_sm.c  emits log lines + render/power requests; this file owns
-//                  the 50 ms task, the key ring drain, NVS/battery/BLE ports
-//                  and the debug-variant gates (SPEC §7.5).
+//                  the deadline-paced 33 ms task, the key ring drain,
+//                  NVS/battery/BLE ports and the debug-variant gates.
 //
 // CONFIG_* gates below need the generated Kconfig header.
 #include "sdkconfig.h"
@@ -55,7 +55,7 @@ _Static_assert((int)BSP_BTN_RIGHT == PORT_BTN_RIGHT, "btn id drift");
 _Static_assert((int)BSP_BTN_OK    == PORT_BTN_OK,    "btn id drift");
 _Static_assert((int)BSP_BTN_BACK  == PORT_BTN_BACK,  "btn id drift");
 
-#define LOOP_MS          50u
+#define LOOP_MS          CH_TICK_MS   /* 33 ms deadline-paced tick (SPEC v1.1 §7.8 ⑤) */
 #define BATTERY_EVERY_MS 1000u
 #define LAST_CARD_KEY    "last_card"
 #define NVS_NAMESPACE    "mochi"
@@ -178,56 +178,101 @@ static struct {
     const char *dir;        /* "fwd" | "rev" */
     uint16_t e;
     uint32_t ms;
+    uint32_t t;             /* ms from `ui: select` to render start (AC-04) */
 } s_perf_anim[CH_ANIM_FRAMES];
 static uint8_t  s_perf_anim_n;
 static uint32_t s_heap_pre_ui;
 static uint32_t s_heap_post_ui;
+static uint32_t s_heap_before_switch;   /* AC-08: sampled when the window opens */
+static uint32_t s_heap_anim_min;        /* min over the 5 intermediate frames  */
+static uint32_t s_heap_after_anim;      /* after the commit terminal frame     */
+static bool     s_anim_window;          /* inside an animation window          */
 
 static uint32_t perf_us_to_ms(int64_t us)
 {
     return (uint32_t)((us + 500) / 1000);
 }
 
-static void perf_frame_home(int from, int to, int e, uint32_t ms)
+/* Animation frames are buffered and printed after the `ui: commit` line in
+ * the SPEC §7.4 order: perf anim x5 -> perf home -> heap before_switch ->
+ * heap anim_min -> heap after_anim.  The boot frame prints the home line
+ * only (no animation window open). */
+static void perf_frame_home(int from, int to, int e, uint32_t ms, uint32_t t_ms)
 {
     if (from != to && e < V1_ANIM_T_MS) {
         if (s_perf_anim_n < CH_ANIM_FRAMES) {
             s_perf_anim[s_perf_anim_n].dir = (to > from) ? "fwd" : "rev";
             s_perf_anim[s_perf_anim_n].e = (uint16_t)e;
             s_perf_anim[s_perf_anim_n].ms = ms;
+            s_perf_anim[s_perf_anim_n].t = t_ms;
             s_perf_anim_n++;
         }
         return;
     }
     for (uint8_t i = 0; i < s_perf_anim_n; i++) {
-        ESP_LOGI(TAG, "perf: frame kind=anim dir=%s e=%u ms=%u",
+        ESP_LOGI(TAG, "perf: frame kind=anim dir=%s e=%u ms=%u t=%u",
                  s_perf_anim[i].dir, (unsigned)s_perf_anim[i].e,
-                 (unsigned)s_perf_anim[i].ms);
+                 (unsigned)s_perf_anim[i].ms, (unsigned)s_perf_anim[i].t);
     }
     s_perf_anim_n = 0;
     ESP_LOGI(TAG, "perf: frame kind=home ms=%u", (unsigned)ms);
+    if (s_anim_window) {
+        s_anim_window = false;
+        ESP_LOGI(TAG, "heap: stage=before_switch free=%u",
+                 (unsigned)s_heap_before_switch);
+        ESP_LOGI(TAG, "heap: stage=anim_min free=%u",
+                 (unsigned)s_heap_anim_min);
+        ESP_LOGI(TAG, "heap: stage=after_anim free=%u",
+                 (unsigned)s_heap_after_anim);
+    }
 }
-#endif /* !CONFIG_MOCHI_DEBUG_DUMP */
 
 /* Home frame paint with the battery level.  Release variant times it, but
- * only when the state machine flags the frame `measure` (SPEC v0.6.3 §7.4
- * Q2); any other HOME repaint only renders. */
-static void render_home_batt(int from, int to, int e, bool measure)
+ * only when the state machine flags the frame `measure` (SPEC §7.4); anim
+ * frames and the commit terminal frame paint through the band-compose
+ * partial path (§7.8 ④) and sample `anim_min` / `after_anim`. */
+static void render_home_batt(const ch_render_t *r)
 {
-#if !CONFIG_MOCHI_DEBUG_DUMP
-    if (!measure) {
-        render_home(from, to, e, s_battery_pct);
+    bool anim = (r->from != r->to && r->e < V1_ANIM_T_MS);
+    if (!r->measure) {
+        if (r->partial) {
+            render_home_partial(r->from, r->to, r->e, s_battery_pct);
+        } else {
+            render_home(r->from, r->to, r->e, s_battery_pct);
+        }
         return;
     }
+    if (anim) {
+        /* AC-08 anim_min: before render_home() of each intermediate frame */
+        uint32_t h = (uint32_t)esp_get_free_heap_size();
+        if (h < s_heap_anim_min) {
+            s_heap_anim_min = h;
+        }
+    }
     int64_t t0 = esp_timer_get_time();
-    render_home(from, to, e, s_battery_pct);
+    if (r->partial) {
+        render_home_partial(r->from, r->to, r->e, s_battery_pct);
+    } else {
+        render_home(r->from, r->to, r->e, s_battery_pct);
+    }
     int64_t t1 = esp_timer_get_time();
-    perf_frame_home(from, to, e, perf_us_to_ms(t1 - t0));
-#else
-    (void)measure;
-    render_home(from, to, e, s_battery_pct);
-#endif
+    if (!anim && s_anim_window) {
+        /* AC-08 after_anim: terminal frame returned, before any log line */
+        s_heap_after_anim = (uint32_t)esp_get_free_heap_size();
+    }
+    perf_frame_home(r->from, r->to, r->e, perf_us_to_ms(t1 - t0), r->t_ms);
 }
+#else
+/* debug variant: no perf/heap lines; partial path still used (AC-17 ②) */
+static void render_home_batt(const ch_render_t *r)
+{
+    if (r->partial) {
+        render_home_partial(r->from, r->to, r->e, s_battery_pct);
+    } else {
+        render_home(r->from, r->to, r->e, s_battery_pct);
+    }
+}
+#endif /* !CONFIG_MOCHI_DEBUG_DUMP */
 
 static void apply_out(const ch_out_t *out)
 {
@@ -240,8 +285,7 @@ static void apply_out(const ch_out_t *out)
     }
     switch (out->render.kind) {
     case CH_RENDER_HOME:
-        render_home_batt(out->render.from, out->render.to, out->render.e,
-                         out->render.measure);
+        render_home_batt(&out->render);
         break;
     case CH_RENDER_FACE_CARD:
         render_face_card();
@@ -335,35 +379,59 @@ static uint8_t key_script_inject(ch_event_t *evs, uint8_t n, uint32_t t_ms)
 /* ------------------- debug variant: capture scenes (§7.5-1) ------------- */
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
-/* manifest.json scene_order (10 acceptance scenes); the boot render itself
- * was already closed as v1_boot_home before this table runs. */
+/* manifest.json scene_order (14 acceptance scenes, SPEC v1.1 §5.1): two
+ * settled Home frames, 10 animation frames and the two card pages.  The
+ * animation frames are produced by the band-compose partial sequence
+ * (AC-17 ②: full settled `from` frame -> partial e=33..165), so the L1
+ * dump also verifies the partial path.  The boot render itself was already
+ * closed as v11_boot_home before this table runs. */
 static const struct {
-    uint8_t kind;       /* 0 home, 1 face page, 2 pokemcp page */
+    uint8_t kind;       /* 0 home full, 1 face page, 2 pokemcp page, 3 home partial */
     uint8_t from, to;
     int16_t e;
-} s_v1_scenes[10] = {
-    { 0, 0, 0, 180 },   /* v1_home_face          */
-    { 0, 1, 1, 180 },   /* v1_home_pokemcp       */
-    { 0, 0, 1, 45  },   /* v1_home_anim_fwd_p25  */
-    { 0, 0, 1, 90  },   /* v1_home_anim_fwd_p50  */
-    { 0, 0, 1, 135 },   /* v1_home_anim_fwd_p75  */
-    { 0, 1, 0, 45  },   /* v1_home_anim_rev_p25  */
-    { 0, 1, 0, 90  },   /* v1_home_anim_rev_p50  */
-    { 0, 1, 0, 135 },   /* v1_home_anim_rev_p75  */
-    { 1, 0, 0, 0   },   /* v1_face_card          */
-    { 2, 0, 0, 0   },   /* v1_pokemcp_card       */
+} s_v11_scenes[14] = {
+    { 0, 0, 0, 180 },   /* v11_home_face          */
+    { 0, 1, 1, 180 },   /* v11_home_pokemcp       */
+    { 3, 0, 1, 33  },   /* v11_home_anim_fwd_e33  */
+    { 3, 0, 1, 66  },   /* v11_home_anim_fwd_e66  */
+    { 3, 0, 1, 99  },   /* v11_home_anim_fwd_e99  */
+    { 3, 0, 1, 132 },   /* v11_home_anim_fwd_e132 */
+    { 3, 0, 1, 165 },   /* v11_home_anim_fwd_e165 */
+    { 3, 1, 0, 33  },   /* v11_home_anim_rev_e33  */
+    { 3, 1, 0, 66  },   /* v11_home_anim_rev_e66  */
+    { 3, 1, 0, 99  },   /* v11_home_anim_rev_e99  */
+    { 3, 1, 0, 132 },   /* v11_home_anim_rev_e132 */
+    { 3, 1, 0, 165 },   /* v11_home_anim_rev_e165 */
+    { 1, 0, 0, 0   },   /* v11_face_card          */
+    { 2, 0, 0, 0   },   /* v11_pokemcp_card       */
 };
 
-static void capture_v1_scenes(void)
+static void capture_v11_scenes(void)
 {
-    for (int i = 0; i < 10; i++) {
-        if (s_v1_scenes[i].kind == 0) {
-            render_home(s_v1_scenes[i].from, s_v1_scenes[i].to,
-                        s_v1_scenes[i].e, s_battery_pct);
-        } else if (s_v1_scenes[i].kind == 1) {
+    for (int i = 0; i < 14; i++) {
+        uint8_t kind = s_v11_scenes[i].kind;
+        uint8_t from = s_v11_scenes[i].from;
+        uint8_t to = s_v11_scenes[i].to;
+        int16_t e = s_v11_scenes[i].e;
+        if (kind == 0) {
+            render_home(from, to, e, s_battery_pct);
+        } else if (kind == 1) {
             render_face_card();
-        } else {
+        } else if (kind == 2) {
             render_pokemcp_card();
+        } else {
+            /* AC-17 ②: the first frame of a run opens on the full settled
+             * `from` frame, painted with the capture stream off so the
+             * dump scene carries only the partial path's band draws. */
+            bool new_run = (i == 0) || s_v11_scenes[i - 1].kind != 3 ||
+                           s_v11_scenes[i - 1].from != from ||
+                           s_v11_scenes[i - 1].to != to;
+            if (new_run) {
+                capture_set_armed(false);
+                render_home(from, from, V1_ANIM_T_MS, s_battery_pct);
+                capture_set_armed(true);
+            }
+            render_home_partial(from, to, e, s_battery_pct);
         }
         capture_end_scene();
     }
@@ -380,6 +448,11 @@ static void app_task(void *arg)
      * not idle time (AC-17) */
     s_ctx.last_tick_ms = t0;
     uint32_t last_battery = t0;
+    /* deadline pacing (SPEC §7.8 ⑤): the loop runs on a fixed 33 ms grid
+     * in esp_timer microseconds, not render + tick.  Each iteration sleeps
+     * to the next grid point; an overrunning frame eats the slack instead
+     * of shifting the grid (e stays nominal, D10). */
+    int64_t loop_next_us = esp_timer_get_time();
 
     for (;;) {
         uint32_t now = now_ms();
@@ -399,6 +472,16 @@ static void app_task(void *arg)
         ch_power_t prev_power = s_ctx.power;
         ch_out_t out;
         ch_tick(&s_ctx, evs, n, now, &out);
+#if !CONFIG_MOCHI_DEBUG_DUMP
+        if (s_ctx.state == CH_ST_HOME_ANIM && !s_anim_window) {
+            /* AC-08 before_switch: sampled when the window opens, in the
+             * same BLE state as the animation; anim_min starts here and
+             * only the 5 intermediate frames may lower it. */
+            s_heap_before_switch = (uint32_t)esp_get_free_heap_size();
+            s_heap_anim_min = s_heap_before_switch;
+            s_anim_window = true;
+        }
+#endif
         apply_out(&out);
 
         if (prev_power == CH_PWR_OFF && s_ctx.power == CH_PWR_ON) {
@@ -414,7 +497,7 @@ static void app_task(void *arg)
                 if (s_ctx.state == CH_ST_HOME_FACE ||
                     s_ctx.state == CH_ST_HOME_POKEMCP) {
                     /* battery redraw: render only, never a measured frame
-                     * (SPEC v0.6.3 §7.4 Q2: no perf line) */
+                     * (SPEC §7.4: no perf line); full frame (§7.8 ④) */
                     render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS,
                                 s_battery_pct);
                 }
@@ -425,7 +508,14 @@ static void app_task(void *arg)
         sync_set_state(&s_sync, map_fw_state(&s_ctx));
         sync_tick(&s_sync, LOOP_MS);
 
-        vTaskDelay(pdMS_TO_TICKS(LOOP_MS));
+        loop_next_us += (int64_t)LOOP_MS * 1000;
+        int64_t rem_us = loop_next_us - esp_timer_get_time();
+        if (rem_us > 0) {
+            /* whole-tick sleep, rounded up: the grid stays anchored */
+            vTaskDelay(pdMS_TO_TICKS((uint32_t)((rem_us + 999) / 1000)));
+        } else {
+            taskYIELD();             /* grid already behind: catch up */
+        }
     }
 }
 
@@ -509,8 +599,8 @@ void app_main(void)
 #endif
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
-    capture_end_scene();             /* close v1_boot_home */
-    capture_v1_scenes();             /* 10 scenes in manifest scene_order */
+    capture_end_scene();             /* close v11_boot_home */
+    capture_v11_scenes();            /* 14 scenes in manifest scene_order */
     capture_disarm();
     /* the console dump is done; show the real screen again */
     render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS, s_battery_pct);

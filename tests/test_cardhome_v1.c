@@ -1,15 +1,24 @@
-/* test_cardhome_v1.c - L0 host test for the CARDHOME-V1 renderer (SPEC v0.5).
+/* test_cardhome_v1.c - L0 host test for the CARDHOME-V1.1 renderer (SPEC v1.1).
  *
  * Drives the real app_render.c through a canvas render_port (no stubs of
  * drawing logic) and checks:
- *   - AC-06 / AC-08 layout numbers (geometry C, animation contract A)
+ *   - AC-01/AC-02 layout numbers (geometry C, 5 animation sample points
+ *     e=33/66/99/132/165, both directions)
+ *   - AC-01: no `MOCHI` label (bbox (16,14,53,16) is all screen background)
  *   - the render_port contract kept from DEF-20261222-LCD-01: exclusive end
  *     coordinates, contiguous w*rows spans, big-endian wire order, no
  *     buffer reuse before flush_wait, draw errors counted
- *   - all 10 acceptance scenes render with zero draw errors
- * With an output directory argument it also writes the 10 host-golden
+ *   - AC-17 partial redraw (band-compose blit, SPEC §7.8): pixel-identical
+ *     to the full renderer on 12 frames (fwd 5 + rev 5 + both commit
+ *     terminal frames, one with a battery change), every partial draw is a
+ *     full 240x8 band, draw count stays inside the feasible domain
+ *   - all 14 acceptance scenes render with zero draw errors; the 10
+ *     animation scenes go through the partial path (same sequence as the
+ *     device debug dump, AC-17 ②)
+ * With an output directory argument it also writes the 14 host-golden
  * candidate `.raw` files (240x320 big-endian RGB565, <scene_id>.raw) in
- * manifest scene_order, for the freeze bundle (SPEC §10.3/§10.5).
+ * manifest scene_order plus `v11_boot_home.raw` (sibling), for the freeze
+ * bundle (SPEC §7.7 D5/D7).
  *
  * Usage: test_cardhome_v1 [outdir]
  */
@@ -35,6 +44,8 @@ static uint32_t s_draws;
 static uint32_t s_draw_px;
 static bool s_in_flight;
 static int s_fails;
+/* AC-17 ①: snapshots of the 5 intermediate frames + the terminal frame */
+static uint16_t s_snap[6][H][W];
 
 static void expect(int ok, const char *what)
 {
@@ -116,16 +127,28 @@ static int rect_eq(const home_rect_t *r, int x, int y, int w, int h)
     return r->x == x && r->y == y && r->w == w && r->h == h;
 }
 
+/* SPEC §5 sample table: e, d, fwd h_face, rev h_face (h_poke = 208 - h_face) */
+static const int s_table_e[5]   = { 33, 66, 99, 132, 165 };
+static const int s_table_d[5]   = { 23, 47, 70, 94, 117 };
+static const int s_table_fwd[5] = { 145, 121, 98, 74, 51 };
+static const int s_table_rev[5] = { 63, 87, 110, 134, 157 };
+
 static void check_layout(void)
 {
     home_layout_t L;
 
-    /* AC-08: d values and contract frames */
+    /* contract d(e) = round_half_up(128 * e / 180) */
     expect(home_anim_d(0) == 0, "d(0)=0");
-    expect(home_anim_d(45) == 32, "d(45)=32");
-    expect(home_anim_d(90) == 64, "d(90)=64");
-    expect(home_anim_d(135) == 96, "d(135)=96");
+    expect(home_anim_d(33) == 23, "d(33)=23");
+    expect(home_anim_d(66) == 47, "d(66)=47");
+    expect(home_anim_d(99) == 70, "d(99)=70");
+    expect(home_anim_d(132) == 94, "d(132)=94");
+    expect(home_anim_d(165) == 117, "d(165)=117");
     expect(home_anim_d(180) == 128, "d(180)=128");
+    /* the retired V1.0 sample points are not part of the v1.1 contract */
+    expect(V1_ANIM_FRAMES == 5 && V1_ANIM_E_STEP == 33 && V1_ANIM_TICK_MS == 33 &&
+           V1_ANIM_T_MS == 180 && V1_ANIM_E_STEP * V1_ANIM_FRAMES == 165,
+           "v1.1 animation constants");
 
     /* AC-06 static Face current */
     home_layout(0, 0, 180, &L);
@@ -143,34 +166,157 @@ static void check_layout(void)
     expect(rect_eq(&L.dot, 222, 80, 8, 8), "home_pokemcp dot");
     expect(L.target == 1, "home_pokemcp target");
 
-    /* AC-08(a) forward contract frames 136/72, 104/104, 72/136 */
-    static const int fwd[3][2] = { { 136, 72 }, { 104, 104 }, { 72, 136 } };
-    static const int rev[3][2] = { { 72, 136 }, { 104, 104 }, { 136, 72 } };
-    static const int es[3] = { 45, 90, 135 };
-    for (int i = 0; i < 3; i++) {
-        home_layout(0, 1, es[i], &L);
-        expect(L.card[0].h == fwd[i][0] && L.card[1].h == fwd[i][1],
-               "anim fwd contract frame");
-        expect(L.card[1].y == L.card[0].y + L.card[0].h, "anim fwd stack");
+    /* AC-02: 5 sample points x 2 directions (10 layouts) */
+    for (int i = 0; i < 5; i++) {
+        int e = s_table_e[i];
+        int hf = s_table_fwd[i], hp = V1_STACK_H - s_table_fwd[i];
+        home_layout(0, 1, e, &L);
+        expect(L.card[0].h == hf && L.card[1].h == hp, "anim fwd height table");
+        expect(L.card[0].y == V1_STACK_Y && L.card[1].y == V1_STACK_Y + hf,
+               "anim fwd stack");
         expect(L.target == 1, "anim fwd target");
-        expect(L.pill.y + 22 == L.card[1].y + L.card[1].h / 2, "anim fwd pill");
-        expect(L.dot.y + 4 == L.card[0].y + L.card[0].h / 2, "anim fwd dot");
-    }
-    for (int i = 0; i < 3; i++) {
-        home_layout(1, 0, es[i], &L);
-        expect(L.card[0].h == rev[i][0] && L.card[1].h == rev[i][1],
-               "anim rev contract frame");
+        expect(L.pill.y + V1_PILL_H / 2 == L.card[1].y + L.card[1].h / 2,
+               "anim fwd pill centre");
+        expect(L.dot.y + V1_DOT / 2 == L.card[0].y + L.card[0].h / 2,
+               "anim fwd dot centre");
+
+        int hr = s_table_rev[i], hpr = V1_STACK_H - s_table_rev[i];
+        home_layout(1, 0, e, &L);
+        expect(L.card[0].h == hr && L.card[1].h == hpr, "anim rev height table");
+        expect(L.card[1].y == V1_STACK_Y + hr, "anim rev stack");
         expect(L.target == 0, "anim rev target");
-        expect(L.pill.y + 22 == L.card[0].y + L.card[0].h / 2, "anim rev pill");
-        expect(L.dot.y + 4 == L.card[1].y + L.card[1].h / 2, "anim rev dot");
+        expect(L.pill.y + V1_PILL_H / 2 == L.card[0].y + L.card[0].h / 2,
+               "anim rev pill centre");
+        expect(L.dot.y + V1_DOT / 2 == L.card[1].y + L.card[1].h / 2,
+               "anim rev dot centre");
+        expect(s_table_d[i] == home_anim_d(e), "sample table d(e)");
     }
-    /* settled at e=180 in both directions, and heights always sum to 208 */
+    /* settled at e=180 in both directions, heights always sum to 208 */
     home_layout(0, 1, 180, &L);
     expect(L.card[0].h == 40 && L.card[1].h == 168, "anim fwd settled");
+    home_layout(1, 0, 180, &L);
+    expect(L.card[0].h == 168 && L.card[1].h == 40, "anim rev settled");
 
     /* visibility thresholds: h=87 no sub, h=88 sub; h=121 no hint, h=122 hint */
-    home_layout(0, 1, 90, &L);
+    home_layout(0, 1, 66, &L);       /* fwd e=66: Face 121 (<122), PokeMCP 87 (<88) */
+    expect(L.card[0].h == 121 && L.card[0].h < V1_HINT_DY + 16, "e=66 Face: no hint");
+    expect(L.card[1].h == 87 && L.card[1].h < V1_SUB_DY + 16, "e=66 PokeMCP: no sub");
+    home_layout(0, 1, 99, &L);       /* fwd e=99: Face 98 (>=88 sub), Poke 110 (<122) */
+    expect(L.card[0].h == 98 && L.card[0].h >= V1_SUB_DY + 16, "e=99 Face: sub only");
+    expect(L.card[1].h == 110 && L.card[1].h < V1_HINT_DY + 16, "e=99 PokeMCP: no hint");
+    home_layout(1, 0, 33, &L);       /* rev e=33: Face 63, PokeMCP 145 (>=122 hint) */
+    expect(L.card[1].h == 145 && L.card[1].h >= V1_HINT_DY + 16, "rev e=33 PokeMCP: hint");
     expect(L.card[0].h + L.card[1].h == V1_STACK_H, "stack height 208");
+}
+
+/* count pixels that differ between the live canvas and a snapshot */
+static int diff_snap(int k)
+{
+    int n = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            if (s_canvas[y][x] != s_snap[k][y][x]) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+/* AC-17 ①: partial sequence from a full settled frame through e=33..165 to
+ * the commit terminal frame; snapshot each partial frame, then render the
+ * full-frame reference and require 0 px diff.  Prints the per-frame draw
+ * count (SPEC §7.8: report information, not a gate beyond the budget). */
+static void check_partial_sequence(const char *name, int from, int to,
+                                   uint8_t bat0, uint8_t bat_term)
+{
+    char msg[128];
+    /* the sequence must start on a full settled frame */
+    render_home(from, from, 180, bat0);
+    expect(render_draw_error_count() == 0, "partial base frame draw errors");
+    for (int k = 0; k < 5; k++) {
+        s_draws = 0;
+        s_draw_px = 0;
+        render_home_partial(from, to, s_table_e[k], bat0);
+        memcpy(s_snap[k], s_canvas, sizeof(s_canvas));
+        snprintf(msg, sizeof(msg), "partial %s e=%d draws=%lu px=%lu",
+                 name, s_table_e[k], (unsigned long)s_draws,
+                 (unsigned long)s_draw_px);
+        printf("INFO %s\n", msg);
+        expect(render_draw_error_count() == 0, "partial frame draw errors");
+        expect(s_draws > 0 && s_draws <= 40,
+               "partial frame draw count inside the 33 ms feasible domain");
+        expect(s_draw_px == s_draws * W * 8,
+               "every partial draw is one full 240x8 band");
+    }
+    s_draws = 0;
+    s_draw_px = 0;
+    render_home_partial(to, to, 180, bat_term);
+    memcpy(s_snap[5], s_canvas, sizeof(s_canvas));
+    printf("INFO partial %s terminal e=180 bat=%u draws=%lu px=%lu\n", name,
+           (unsigned)bat_term, (unsigned long)s_draws, (unsigned long)s_draw_px);
+    expect(render_draw_error_count() == 0, "partial terminal frame draw errors");
+    expect(s_draws > 0 && s_draws <= 40, "partial terminal draw count <= 40");
+    expect(s_draw_px == s_draws * W * 8, "terminal draws are full bands");
+    if (bat_term != bat0) {
+        /* R9: the battery rect must be in the dirty set -> more bands */
+        expect(s_draws > 26, "battery change adds dirty bands (R9)");
+    }
+
+    /* full-frame reference for each of the 6 frames: 0 px diff */
+    for (int k = 0; k < 5; k++) {
+        render_home(from, to, s_table_e[k], bat0);
+        snprintf(msg, sizeof(msg), "AC-17 0 px diff %s e=%d", name, s_table_e[k]);
+        expect(diff_snap(k) == 0, msg);
+    }
+    render_home(to, to, 180, bat_term);
+    snprintf(msg, sizeof(msg), "AC-17 0 px diff %s terminal bat=%u", name,
+             (unsigned)bat_term);
+    expect(diff_snap(5) == 0, msg);
+}
+
+static void check_partial_fallback(void)
+{
+    /* no previous HOME frame (card page on the panel) -> full frame */
+    render_face_card();
+    s_draws = 0;
+    s_draw_px = 0;
+    render_home_partial(0, 1, 33, 87);
+    expect(s_draws > 40, "partial without a base frame falls back to full");
+    expect(render_draw_error_count() == 0, "fallback draw errors");
+
+    /* after a full settled frame the tracking is live again */
+    render_home(0, 0, 180, 87);
+    s_draws = 0;
+    render_home_partial(0, 1, 33, 87);
+    expect(s_draws > 0 && s_draws <= 40, "partial after full base is banded");
+}
+
+static void check_no_mochi(void)
+{
+    /* R1: the left status label is gone -- bbox (16,14,53,16) is all BG */
+    for (int sel = 0; sel < 2; sel++) {
+        render_home(sel, sel, 180, 98);
+        int ink = 0;
+        for (int y = 14; y < 14 + 16; y++) {
+            for (int x = 16; x < 16 + 53; x++) {
+                if (px(x, y) != V1_COL_BG) {
+                    ink++;
+                }
+            }
+        }
+        expect(ink == 0, "R1: MOCHI bbox is all screen background");
+        /* the right-side battery readout is still drawn */
+        int bat = 0;
+        for (int y = 0; y < 44; y++) {
+            for (int x = 152; x < W; x++) {
+                if (px(x, y) != V1_COL_BG) {
+                    bat++;
+                }
+            }
+        }
+        expect(bat > 100, "status bar battery still drawn (x >= 152)");
+    }
 }
 
 static bool s_failed_once;
@@ -200,21 +346,27 @@ static const render_port_t s_fail_port = {
 
 typedef struct {
     const char *scene_id;
-    int kind;                    /* 0 home, 1 face page, 2 pokemcp page */
+    int kind;                    /* 0 home full, 1 face page, 2 pokemcp page,
+                                    3 home partial (animation) */
     int from, to, e;
 } scene_t;
 
-static const scene_t s_scenes[10] = {
-    { "v1_home_face",          0, 0, 0, 180 },
-    { "v1_home_pokemcp",       0, 1, 1, 180 },
-    { "v1_home_anim_fwd_p25",  0, 0, 1, 45 },
-    { "v1_home_anim_fwd_p50",  0, 0, 1, 90 },
-    { "v1_home_anim_fwd_p75",  0, 0, 1, 135 },
-    { "v1_home_anim_rev_p25",  0, 1, 0, 45 },
-    { "v1_home_anim_rev_p50",  0, 1, 0, 90 },
-    { "v1_home_anim_rev_p75",  0, 1, 0, 135 },
-    { "v1_face_card",          1, 0, 0, 0 },
-    { "v1_pokemcp_card",       2, 0, 0, 0 },
+/* SPEC v1.1 §5.1 manifest scene_order (14 scenes) */
+static const scene_t s_scenes[14] = {
+    { "v11_home_face",           0, 0, 0, 180 },
+    { "v11_home_pokemcp",        0, 1, 1, 180 },
+    { "v11_home_anim_fwd_e33",   3, 0, 1, 33  },
+    { "v11_home_anim_fwd_e66",   3, 0, 1, 66  },
+    { "v11_home_anim_fwd_e99",   3, 0, 1, 99  },
+    { "v11_home_anim_fwd_e132",  3, 0, 1, 132 },
+    { "v11_home_anim_fwd_e165",  3, 0, 1, 165 },
+    { "v11_home_anim_rev_e33",   3, 1, 0, 33  },
+    { "v11_home_anim_rev_e66",   3, 1, 0, 66  },
+    { "v11_home_anim_rev_e99",   3, 1, 0, 99  },
+    { "v11_home_anim_rev_e132",  3, 1, 0, 132 },
+    { "v11_home_anim_rev_e165",  3, 1, 0, 165 },
+    { "v11_face_card",           1, 0, 0, 0   },
+    { "v11_pokemcp_card",        2, 0, 0, 0   },
 };
 
 int main(int argc, char **argv)
@@ -231,14 +383,33 @@ int main(int argc, char **argv)
     expect(render_draw_error_count() == 0, "render_init draw errors");
     expect(s_draws > 0, "render_init drew");
 
-    for (int i = 0; i < 10; i++) {
+    s_draws = 0;
+    s_draw_px = 0;
+    for (int i = 0; i < 14; i++) {
         const scene_t *s = &s_scenes[i];
         s_draws = 0;
         s_draw_px = 0;
-        switch (s->kind) {
-        case 0: render_home(s->from, s->to, s->e, 98); break;
-        case 1: render_face_card(); break;
-        default: render_pokemcp_card(); break;
+        if (s->kind == 0) {
+            render_home(s->from, s->to, s->e, 98);
+        } else if (s->kind == 1) {
+            render_face_card();
+        } else if (s->kind == 2) {
+            render_pokemcp_card();
+        } else {
+            /* same sequence as the device debug dump (AC-17 ②): the first
+             * frame of a run opens on the full settled `from` frame */
+            bool new_run = (i == 0) || s_scenes[i - 1].kind != 3 ||
+                           s_scenes[i - 1].from != s->from ||
+                           s_scenes[i - 1].to != s->to;
+            if (new_run) {
+                s_draws = 0;
+                render_home(s->from, s->from, 180, 98);
+            }
+            s_draws = 0;
+            s_draw_px = 0;
+            render_home_partial(s->from, s->to, s->e, 98);
+            expect(s_draws > 0 && s_draws <= 40 && s_draw_px == s_draws * W * 8,
+                   "animation scene came from the banded partial path");
         }
         char msg[96];
         snprintf(msg, sizeof(msg), "%s drew", s->scene_id);
@@ -248,6 +419,12 @@ int main(int argc, char **argv)
         if (outdir != NULL) {
             write_raw(outdir, s->scene_id);
         }
+    }
+    if (outdir != NULL) {
+        /* §7.7 D7: v11_boot_home is a sibling file, not a scene_order entry;
+         * with NVS missing the boot render is the settled Face Home frame */
+        render_home(0, 0, 180, 98);
+        write_raw(outdir, "v11_boot_home");
     }
 
     /* byte order / palette probes on the settled Face Home frame */
@@ -261,6 +438,7 @@ int main(int argc, char **argv)
     expect(px(226, 252) == V1_COL_SAGE, "rail dot is SAGE");
     expect(px(50, 70) == V1_COL_TILE, "Face card tile 0x18C3");
     expect(px(100, 236) == V1_COL_POKE, "collapsed PokeMCP card 0x5AEA");
+    check_no_mochi();
 
     /* Face page probes (status_dot 0xE1E6 on black, eyes INK) */
     render_face_card();
@@ -269,6 +447,11 @@ int main(int argc, char **argv)
     render_pokemcp_card();
     expect(px(60, 80) == V1_COL_POKE, "pokemcp panel");
     expect(px(100, 86) == V1_COL_TILE, "pokemcp tile");
+
+    /* AC-17 ①: partial vs full, 12 frames (5 fwd + 5 rev + 2 terminals) */
+    check_partial_sequence("fwd", 0, 1, 87, 86);     /* terminal battery change (R9) */
+    check_partial_sequence("rev", 1, 0, 87, 87);     /* terminal battery unchanged   */
+    check_partial_fallback();
 
     /* a dead draw surface must be counted, not swallowed */
     render_attach_port(&s_fail_port);
@@ -286,6 +469,6 @@ int main(int argc, char **argv)
         printf("FAILED %d\n", s_fails);
         return 1;
     }
-    printf("PASS test_cardhome_v1 (10 scenes, layout AC-06/08, port contract)\n");
+    printf("PASS test_cardhome_v1 (14 scenes, layout v1.1 AC-01/02, AC-17 partial 0 px diff)\n");
     return 0;
 }

@@ -39,6 +39,11 @@
 #define V1_FOOTER_Y        291
 #define V1_STATUS_Y        14
 #define V1_ANIM_T_MS       180
+/* V1.1 animation contract (SPEC v1.1 §7.3): tick P = 33 ms, 5 intermediate
+ * frames e = 33/66/99/132/165, T = 180 ms unchanged. */
+#define V1_ANIM_TICK_MS    33
+#define V1_ANIM_FRAMES     5
+#define V1_ANIM_E_STEP     33
 
 #define V1_CARD_FACE       0
 #define V1_CARD_POKEMCP    1
@@ -63,6 +68,15 @@ void render_init(void);
 /* Full-frame Home paint at elapsed `e_ms` of the from->to transition;
  * render_home(sel, sel, V1_ANIM_T_MS, pct) is the static Home_<sel> frame. */
 void render_home(int from, int to, int e_ms, uint8_t battery_pct);
+/* Partial redraw for the V1.1 animation (SPEC v1.1 §7.8 contract 2):
+ * band-compose blit -- every dirty 8-row band is composed into the shared
+ * s_band buffer with the same primitives/order as render_home() and flushed
+ * with ONE draw + flush_wait (240x8, 3,840 B; no second framebuffer).
+ * Dirty bands come from the previous and the new home_layout (conservative
+ * geometry) plus the battery rect when the battery value changed (R9).
+ * Output is pixel-identical to render_home() (AC-17 ①). Falls back to a
+ * full render_home() when no previous HOME frame is on the panel. */
+void render_home_partial(int from, int to, int e_ms, uint8_t battery_pct);
 void render_face_card(void);      /* AC-11 idle first frame              */
 void render_pokemcp_card(void);   /* AC-12 placeholder page              */
 void render_colorpage(void);      /* 5-band RGB565 self-test page        */

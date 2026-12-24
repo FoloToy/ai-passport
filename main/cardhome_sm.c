@@ -60,20 +60,25 @@ static void key_line(ch_ctx_t *c, ch_event_t ev)
 }
 
 static void render_home_req(ch_out_t *out, int from, int to, int e,
-                            bool measure)
+                            bool measure, bool partial)
 {
     out->render.kind = CH_RENDER_HOME;
     out->render.from = from;
     out->render.to = to;
     out->render.e = e;
     out->render.measure = measure;     /* AC-19 gate, SPEC v0.6.3 §7.4 Q2 */
+    out->render.partial = partial;     /* SPEC v1.1 §7.8 ④                */
+    out->render.t_ms = 0;
 }
 
 /* `measure` is true only for the boot first frame and the commit terminal
- * frame (plus the animation frames in ch_tick); wake / back pass false. */
-static void render_settled(ch_out_t *out, uint8_t sel, bool measure)
+ * frame (plus the animation frames in ch_tick); wake / back pass false.
+ * `partial` is true only for the commit terminal frame here (the animation
+ * frames set it in ch_tick); boot / back / wake stay full-frame. */
+static void render_settled(ch_out_t *out, uint8_t sel, bool measure,
+                           bool partial)
 {
-    render_home_req(out, sel, sel, (int)CH_T_ANIM_MS, measure);
+    render_home_req(out, sel, sel, (int)CH_T_ANIM_MS, measure, partial);
 }
 
 static void power_req(ch_out_t *out, ch_power_t p)
@@ -141,6 +146,7 @@ void ch_boot(ch_ctx_t *c, ch_restore_t reason, uint8_t value, uint32_t now_ms,
     c->anim_from = 0;
     c->anim_to = 0;
     c->anim_elapsed_ms = 0;
+    c->anim_start_ms = now_ms;
     c->anim_frames = 0;
     c->anim_q_n = 0;
     c->last_tick_ms = now_ms;
@@ -148,7 +154,7 @@ void ch_boot(ch_ctx_t *c, ch_restore_t reason, uint8_t value, uint32_t now_ms,
 
     ch_log(c, "ui: restored sel=%u (reason=%s)", (unsigned)sel,
            restore_name(reason));
-    render_settled(out, sel, true);          /* boot first frame: measured */
+    render_settled(out, sel, true, false);   /* boot first frame: measured */
     power_req(out, CH_PWR_ON);
 }
 
@@ -167,10 +173,11 @@ static void wake_from_off(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
     c->anim_elapsed_ms = 0;
     c->idle_ms = 0;
     ch_log(c, "ui: wake sel=%u", (unsigned)c->sel);
-    render_settled(out, c->sel, false);      /* wake repaint: not measured */
+    render_settled(out, c->sel, false, false);  /* wake repaint: not measured */
 }
 
-static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
+static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out,
+                            uint32_t now_ms)
 {
     key_line(c, ev);
     if (ev == CH_EV_UP || ev == CH_EV_DOWN) {
@@ -181,6 +188,7 @@ static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
         c->anim_from = from;
         c->anim_to = to;
         c->anim_elapsed_ms = 0;
+        c->anim_start_ms = now_ms;       /* t= origin (AC-04) */
         c->anim_frames = 0;
         c->anim_q_n = 0;
     } else if (ev == CH_EV_OK) {
@@ -203,7 +211,7 @@ static void handle_card_face_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
         c->happy = false;
         c->happy_left_ms = 0;
         ch_log(c, "ui: back from=face sel=0");
-        render_settled(out, 0, false);       /* back repaint: not measured */
+        render_settled(out, 0, false, false);   /* back repaint: not measured */
     } else {
         c->happy = true;
         c->happy_left_ms = CH_T_HAPPY_MS;
@@ -219,7 +227,7 @@ static void handle_card_pokemcp_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
         c->state = CH_ST_HOME_POKEMCP;
         c->entered = 0;
         ch_log(c, "ui: back from=pokemcp sel=1");
-        render_settled(out, 1, false);       /* back repaint: not measured */
+        render_settled(out, 1, false, false);   /* back repaint: not measured */
     } else {
         ch_log(c, "ui: card disabled key=%s", ch_event_name(ev));
     }
@@ -255,7 +263,7 @@ static void anim_commit(ch_ctx_t *c, ch_out_t *out)
     }
     ch_log(c, "ui: commit sel=%u save=%s dur_ms=%u", (unsigned)to, save,
            (unsigned)c->anim_elapsed_ms);
-    render_settled(out, to, true);           /* commit terminal frame: measured */
+    render_settled(out, to, true, true);     /* commit terminal: measured + partial */
 }
 
 void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
@@ -294,7 +302,7 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         switch (c->state) {
         case CH_ST_HOME_FACE:
         case CH_ST_HOME_POKEMCP:
-            handle_home_key(c, ev, out);
+            handle_home_key(c, ev, out, now_ms);
             break;
         case CH_ST_HOME_ANIM:
             /* window: queue silently; drained on the commit tick */
@@ -320,7 +328,8 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         } else if (c->anim_frames < CH_ANIM_FRAMES) {
             c->anim_frames++;
             render_home_req(out, c->anim_from, c->anim_to,
-                            CH_ANIM_E_STEP * (int)c->anim_frames, true);
+                            CH_ANIM_E_STEP * (int)c->anim_frames, true, true);
+            out->render.t_ms = now_ms - c->anim_start_ms;
         }
         return;                     /* no power timeouts inside the window */
     }
