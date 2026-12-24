@@ -1,40 +1,40 @@
-// main.c - Mochi companion: card shell + face + BLE card sync.
+// main.c - CARDHOME-V1 card home: Face / PokeMCP card stack + card pages.
 //
 // Derivative application for the FoloToy AI Passport (ESP32-C3, ESP-IDF
-// 5.5.3). All UI screens, navigation and interactions are original to this
-// app (per the mandatory UI redesign rule); the baseline demo test shell was
-// removed with main/demo.h.
+// 5.5.3, no PSRAM). All screens and interactions are original to this app
+// (the baseline demo test shell was removed with main/demo.h).
 //
-// Architecture (sprint1_firmware logic layer, host-tested):
-//   power.c        backlight/panel policy (wake: panel first, then light)
-//   state_machine  C face -> B cards -> A away, timers from last keypress
-//   card_shell     card stack, edge reveal, no rotation
-//   face_anim      NORMAL/BLINK/HAPPY with deterministic blink schedule
-//   card_format    card v1 TLV codec (BLE + flash)
-//   ble_card_sync  Card Sync v1.1 peripheral logic (NimBLE port: app_ble.c)
+// Layers:
+//   cardhome_sm.c  pure-logic UI state machine (host-tested L0):
+//                  gesture x state matrix, animation window, HAPPY,
+//                  idle power layer, last_card NVS contract, §7.4 logs
+//   app_render.c   V1 renderer (BONE-GRAPHITE palette, geometry C,
+//                  animation contract A frames, 8-row band text compose)
+//   cardhome_sm.c  emits log lines + render/power requests; this file owns
+//                  the 50 ms task, the key ring drain, NVS/battery/BLE ports
+//                  and the debug-variant gates (SPEC §7.5).
 //
 // CONFIG_* gates below need the generated Kconfig header.
 #include "sdkconfig.h"
 
-// FreeRTOS layout: one 50 ms app task owns all logic-layer contexts; the BSP
-// button callback and NimBLE GATT callbacks only enqueue events.
+#include <string.h>
+
 #include "app_render.h"
+#include "cardhome_sm.h"
 #if CONFIG_MOCHI_DEBUG_DUMP
-#include "capture_port.h"   /* visual loop L1: MODP streaming port */
+#include "capture_port.h"        /* debug variant: MODP streaming dump port */
 #endif
 #include "ble_card_sync.h"
-#include "bsp.h"                 /* fw logic layer (main/fw/include)      */
-#include "bsp_battery.h"         /* repo BSP: CW2017 fuel gauge           */
-#include "app_button.h"         /* repo key adapter, fw types only      */
-#include "bsp_display.h"        /* repo BSP: ST7789 + backlight          */
-#include "card_format.h"
-#include "card_shell.h"
-#include "face_anim.h"
-#include "power.h"
-#include "state_machine.h"
+#include "bsp.h"                 /* fw logic layer types (fw/include)      */
+#include "bsp_battery.h"         /* repo BSP: CW2017 fuel gauge            */
+#include "app_button.h"          /* repo key adapter, plain PORT_BTN_*     */
+#include "bsp_display.h"         /* repo BSP: ST7789 + backlight           */
+#include "power.h"               /* fw power policy (panel/backlight order)*/
+#include "state_machine.h"       /* fw_state_t for the BLE ACK byte 1      */
 
 #include "esp_log.h"
 #include "esp_timer.h"
+#include "nvs.h"
 #include "nvs_flash.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
@@ -43,7 +43,6 @@
 const sync_io_t *mochi_ble_io(void);
 esp_err_t mochi_ble_start(sync_ctx_t *sync);
 void mochi_ble_pump(void);
-bool mochi_ble_connected(void);
 bool mochi_ble_load_stored(uint8_t *buf, size_t *len, uint32_t *seq);
 
 static const char *TAG = "mochi";
@@ -52,137 +51,307 @@ static const char *TAG = "mochi";
 _Static_assert((int)BSP_BTN_NONE  == PORT_BTN_NONE,  "btn id drift");
 _Static_assert((int)BSP_BTN_LEFT  == PORT_BTN_LEFT,  "btn id drift");
 _Static_assert((int)BSP_BTN_RIGHT == PORT_BTN_RIGHT, "btn id drift");
-_Static_assert((int)BSP_BTN_OK   == PORT_BTN_OK,    "btn id drift");
-_Static_assert((int)BSP_BTN_BACK == PORT_BTN_BACK,  "btn id drift");
+_Static_assert((int)BSP_BTN_OK    == PORT_BTN_OK,    "btn id drift");
+_Static_assert((int)BSP_BTN_BACK  == PORT_BTN_BACK,  "btn id drift");
 
-#define LOOP_MS       50u
+#define LOOP_MS          50u
 #define BATTERY_EVERY_MS 1000u
+#define LAST_CARD_KEY    "last_card"
+#define NVS_NAMESPACE    "mochi"
 
-static sm_ctx_t    s_sm;
-static face_ctx_t  s_face;
-static card_shell_t s_cs;
-static sync_ctx_t  s_sync;
-static shell_content_t s_content;
-static bool s_cs_inited;
-static fw_state_t s_last_state = ST_C_BRIGHT;
-static bool s_face_dirty = true;
-static bool s_shell_dirty = true;
-static bool s_last_entered;
+static ch_ctx_t   s_ctx;
+static sync_ctx_t s_sync;
+static uint8_t    s_battery_pct;
+static uint16_t   s_draw_error_logged;
 
-static void handle_button(bsp_btn_t fwbtn)
+static uint32_t now_ms(void)
 {
-    if (fwbtn == BSP_BTN_NONE) {
-        return;
-    }
-    fw_state_t before = sm_state(&s_sm);
+    return (uint32_t)(esp_timer_get_time() / 1000);
+}
 
-    if (before == ST_A_OUT) {
-        /* wake: postcard card first, open the 60 s sync window */
-        sync_start_window(&s_sync, SYNC_ADV_WINDOW_MS);
-    }
-    if (before == ST_C_BRIGHT || before == ST_C_DIM) {
-        face_button(&s_face);          /* any key in C -> HAPPY burst */
-    }
+/* ------------------------------ ports ---------------------------------- */
 
-    sm_button(&s_sm, fwbtn);
+static void sm_log(void *user, const char *line)
+{
+    (void)user;
+    ESP_LOGI(TAG, "%s", line);
+}
 
-    fw_state_t after = sm_state(&s_sm);
-    if (after == ST_B_SHELL && before != ST_B_SHELL) {
-        if (s_sm.from_a) {
-            cs_init(&s_cs, CARD_POSTCARD);
-        } else if (!s_cs_inited) {
-            cs_init(&s_cs, CARD_PREP);
-        }
-        s_cs_inited = true;
-        s_shell_dirty = true;
+/* AC-16 / §7.2: write only last_card, single set+commit attempt. */
+static bool sm_save_last_card(void *user, uint8_t value)
+{
+    (void)user;
+#if CONFIG_MOCHI_FAULT_LAST_CARD_WRITE_FAIL_ONCE
+    static bool s_failed_once;
+    if (!s_failed_once) {
+        s_failed_once = true;
+        ESP_LOGW(TAG, "fault injection: last_card write fails once");
+        return false;
     }
-    if (after == ST_C_BRIGHT || after == ST_C_DIM) {
-        s_face_dirty = true;
+#endif
+    nvs_handle_t h;
+    if (nvs_open(NVS_NAMESPACE, NVS_READWRITE, &h) != ESP_OK) {
+        return false;
     }
-    if (after == ST_B_SHELL) {
-        cs_button(&s_cs, fwbtn);
-        s_shell_dirty = true;
+    esp_err_t err = nvs_set_u8(h, LAST_CARD_KEY, value);
+    if (err == ESP_OK) {
+        err = nvs_commit(h);
+    }
+    nvs_close(h);
+    return err == ESP_OK;
+}
+
+/* AC-01 / AC-02 / AC-03: read + classify last_card (never erases NVS). */
+static ch_restore_t read_last_card(uint8_t *out_sel)
+{
+    *out_sel = 0;
+#if CONFIG_MOCHI_FAULT_LAST_CARD_MISSING
+    return ch_classify_last_card(CH_NVS_NOT_FOUND, 0, 0, out_sel);
+#elif CONFIG_MOCHI_FAULT_LAST_CARD_GARBAGE
+    /* SPEC §7.5-2: fixed injected value 0x02 (>=2 -> garbage fallback) */
+    return ch_classify_last_card(CH_NVS_OK, 1, 0x02, out_sel);
+#elif CONFIG_MOCHI_FAULT_LAST_CARD_READ_ERROR
+    return ch_classify_last_card(CH_NVS_READ_ERROR, 0, 0, out_sel);
+#else
+    nvs_handle_t h;
+    esp_err_t err = nvs_open(NVS_NAMESPACE, NVS_READONLY, &h);
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ch_classify_last_card(CH_NVS_NOT_FOUND, 0, 0, out_sel);
+    }
+    if (err != ESP_OK) {
+        return ch_classify_last_card(CH_NVS_READ_ERROR, 0, 0, out_sel);
+    }
+    uint8_t v = 0;
+    size_t len = sizeof(v);
+    err = nvs_get_u8(h, LAST_CARD_KEY, &v);
+    nvs_close(h);
+    if (err == ESP_OK) {
+        return ch_classify_last_card(CH_NVS_OK, len, v, out_sel);
+    }
+    if (err == ESP_ERR_NVS_NOT_FOUND) {
+        return ch_classify_last_card(CH_NVS_NOT_FOUND, 0, 0, out_sel);
+    }
+    if (err == ESP_ERR_NVS_TYPE_MISMATCH) {
+        return ch_classify_last_card(CH_NVS_TYPE_MISMATCH, 0, 0, out_sel);
+    }
+    if (err == ESP_ERR_NVS_INVALID_LENGTH) {
+        return ch_classify_last_card(CH_NVS_LEN_MISMATCH, 0, 0, out_sel);
+    }
+    return ch_classify_last_card(CH_NVS_READ_ERROR, 0, 0, out_sel);
+#endif
+}
+
+/* BLE Card Sync ACK byte 1 keeps the fw_state_t power-level vocabulary. */
+static fw_state_t map_fw_state(const ch_ctx_t *c)
+{
+    if (c->power == CH_PWR_OFF) {
+        return ST_A_OUT;
+    }
+    if (c->power == CH_PWR_DIM) {
+        return ST_C_DIM;
+    }
+    return ST_B_SHELL;
+}
+
+static ch_event_t map_key(int port_btn)
+{
+    switch (port_btn) {
+    case PORT_BTN_LEFT:  return CH_EV_UP;
+    case PORT_BTN_RIGHT: return CH_EV_DOWN;
+    case PORT_BTN_OK:    return CH_EV_OK;
+    default:             return CH_EV_LONG_OK;   /* PORT_BTN_BACK */
     }
 }
 
-static void update_postcard_view(void)
+static void apply_out(const ch_out_t *out)
 {
-    /* seq moved -> a new card was accepted and committed to NVS */
-    if (s_sync.card_seq != s_content.seq) {
-        card_t c;
-        if (cf_unpack(s_sync.pending_blob, s_sync.pending_len, &c) == 0) {
-            s_content.post = c;
-            s_content.has_postcard = true;
-            s_content.seq = s_sync.card_seq;
-            ESP_LOGI(TAG, "new postcard seq=%lu title=%.16s",
-                     (unsigned long)s_content.seq, c.title);
+    if (out->power_set) {
+        switch (out->power) {
+        case CH_PWR_ON:  power_set(PWR_ON);  break;
+        case CH_PWR_DIM: power_set(PWR_DIM); break;
+        case CH_PWR_OFF: power_set(PWR_OFF); break;
         }
-        s_shell_dirty = true;
+    }
+    switch (out->render.kind) {
+    case CH_RENDER_HOME:
+        render_home(out->render.from, out->render.to, out->render.e,
+                    s_battery_pct);
+        break;
+    case CH_RENDER_FACE_CARD:
+        render_face_card();
+        break;
+    case CH_RENDER_POKEMCP_CARD:
+        render_pokemcp_card();
+        break;
+    case CH_RENDER_NONE:
+    default:
+        break;
+    }
+    if (render_draw_error_count() != s_draw_error_logged) {
+        s_draw_error_logged = (uint16_t)render_draw_error_count();
+        ESP_LOGE(TAG, "render draw_error count=%u", (unsigned)s_draw_error_logged);
     }
 }
+
+/* --------------------- debug variant: key script (§7.5-3) --------------- */
+
+#if CONFIG_MOCHI_KEY_SCRIPT_ENABLE
+static const char *s_script = CONFIG_MOCHI_KEY_SCRIPT;
+static const char *s_script_p;
+static bool s_script_done;
+static bool s_script_have;
+static uint32_t s_script_ms;
+static ch_event_t s_script_ev;
+
+/* Script format: "ms:EV,ms:EV" with EV in {UP,DOWN,OK,LONG_OK}; the time
+ * base is the start of app_task (t=0 at the first tick after boot). */
+static bool script_parse_next(void)
+{
+    if (s_script_p == NULL) {
+        s_script_p = s_script;
+    }
+    while (*s_script_p == ' ' || *s_script_p == ',') {
+        s_script_p++;
+    }
+    if (*s_script_p == '\0') {
+        s_script_done = true;
+        return false;
+    }
+    uint32_t ms = 0;
+    bool digits = false;
+    while (*s_script_p >= '0' && *s_script_p <= '9') {
+        ms = ms * 10u + (uint32_t)(*s_script_p - '0');
+        s_script_p++;
+        digits = true;
+    }
+    if (!digits || *s_script_p != ':') {
+        s_script_done = true;
+        return false;
+    }
+    s_script_p++;
+    if (strncmp(s_script_p, "LONG_OK", 7) == 0) {
+        s_script_ev = CH_EV_LONG_OK;
+        s_script_p += 7;
+    } else if (strncmp(s_script_p, "DOWN", 4) == 0) {
+        s_script_ev = CH_EV_DOWN;
+        s_script_p += 4;
+    } else if (strncmp(s_script_p, "UP", 2) == 0) {
+        s_script_ev = CH_EV_UP;
+        s_script_p += 2;
+    } else if (strncmp(s_script_p, "OK", 2) == 0) {
+        s_script_ev = CH_EV_OK;
+        s_script_p += 2;
+    } else {
+        s_script_done = true;
+        return false;
+    }
+    s_script_ms = ms;
+    s_script_have = true;
+    return true;
+}
+
+static uint8_t key_script_inject(ch_event_t *evs, uint8_t n, uint32_t t_ms)
+{
+    while (n < 16 && !s_script_done) {
+        if (!s_script_have && !script_parse_next()) {
+            break;
+        }
+        if (t_ms < s_script_ms) {
+            break;
+        }
+        evs[n++] = s_script_ev;
+        s_script_have = false;
+    }
+    return n;
+}
+#endif /* CONFIG_MOCHI_KEY_SCRIPT_ENABLE */
+
+/* ------------------- debug variant: capture scenes (§7.5-1) ------------- */
+
+#if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
+/* manifest.json scene_order (10 acceptance scenes); the boot render itself
+ * was already closed as v1_boot_home before this table runs. */
+static const struct {
+    uint8_t kind;       /* 0 home, 1 face page, 2 pokemcp page */
+    uint8_t from, to;
+    int16_t e;
+} s_v1_scenes[10] = {
+    { 0, 0, 0, 180 },   /* v1_home_face          */
+    { 0, 1, 1, 180 },   /* v1_home_pokemcp       */
+    { 0, 0, 1, 45  },   /* v1_home_anim_fwd_p25  */
+    { 0, 0, 1, 90  },   /* v1_home_anim_fwd_p50  */
+    { 0, 0, 1, 135 },   /* v1_home_anim_fwd_p75  */
+    { 0, 1, 0, 45  },   /* v1_home_anim_rev_p25  */
+    { 0, 1, 0, 90  },   /* v1_home_anim_rev_p50  */
+    { 0, 1, 0, 135 },   /* v1_home_anim_rev_p75  */
+    { 1, 0, 0, 0   },   /* v1_face_card          */
+    { 2, 0, 0, 0   },   /* v1_pokemcp_card       */
+};
+
+static void capture_v1_scenes(void)
+{
+    for (int i = 0; i < 10; i++) {
+        if (s_v1_scenes[i].kind == 0) {
+            render_home(s_v1_scenes[i].from, s_v1_scenes[i].to,
+                        s_v1_scenes[i].e, s_battery_pct);
+        } else if (s_v1_scenes[i].kind == 1) {
+            render_face_card();
+        } else {
+            render_pokemcp_card();
+        }
+        capture_end_scene();
+    }
+}
+#endif /* CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT */
+
+/* ------------------------------ app task -------------------------------- */
 
 static void app_task(void *arg)
 {
     (void)arg;
-    uint32_t battery_timer = 0;
+    uint32_t t0 = now_ms();
+    uint32_t last_battery = t0;
 
     for (;;) {
+        uint32_t now = now_ms();
+        ch_event_t evs[16];
+        uint8_t n = 0;
         int key;
-        while (mochi_button_poll(&key)) {
-            handle_button((bsp_btn_t)key);
+
+        while (n < 16 && mochi_button_poll(&key)) {
+            if (key != PORT_BTN_NONE) {
+                evs[n++] = map_key(key);
+            }
+        }
+#if CONFIG_MOCHI_KEY_SCRIPT_ENABLE
+        n = key_script_inject(evs, n, now - t0);
+#endif
+
+        ch_power_t prev_power = s_ctx.power;
+        ch_out_t out;
+        ch_tick(&s_ctx, evs, n, now, &out);
+        apply_out(&out);
+
+        if (prev_power == CH_PWR_OFF && s_ctx.power == CH_PWR_ON) {
+            /* wake from OFF (old A_OUT wake): open the BLE sync window */
+            sync_start_window(&s_sync, SYNC_ADV_WINDOW_MS);
+        }
+
+        if (now - last_battery >= BATTERY_EVERY_MS) {
+            last_battery = now;
+            uint8_t b = bsp_battery_pct();
+            if (b != s_battery_pct) {
+                s_battery_pct = b;
+                if (s_ctx.state == CH_ST_HOME_FACE ||
+                    s_ctx.state == CH_ST_HOME_POKEMCP) {
+                    render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS, s_battery_pct);
+                }
+            }
         }
 
         mochi_ble_pump();
-        update_postcard_view();
-
-        sm_tick(&s_sm, LOOP_MS);
-        sync_set_state(&s_sync, sm_state(&s_sm));
+        sync_set_state(&s_sync, map_fw_state(&s_ctx));
         sync_tick(&s_sync, LOOP_MS);
-
-        battery_timer += LOOP_MS;
-        if (battery_timer >= BATTERY_EVERY_MS) {
-            battery_timer = 0;
-            uint8_t b = bsp_battery_pct();
-            if (b != s_content.battery) {
-                s_content.battery = b;
-                s_shell_dirty = true;   /* status card battery line */
-            }
-        }
-        bool conn = mochi_ble_connected();
-        if (conn != s_content.ble_connected) {
-            s_content.ble_connected = conn;
-            s_shell_dirty = true;
-        }
-        bool syncing = sync_advertising(&s_sync);
-        if (syncing != s_content.syncing) {
-            s_content.syncing = syncing;
-            s_shell_dirty = true;
-        }
-
-        switch (sm_state(&s_sm)) {
-        case ST_C_BRIGHT:
-        case ST_C_DIM:
-            face_tick(&s_face, LOOP_MS);
-            if (s_face_dirty) {
-                render_face(&s_face);
-                s_face_dirty = false;
-            }
-            break;
-        case ST_B_SHELL:
-            cs_tick(&s_cs, LOOP_MS);
-            if (s_shell_dirty || cs_switching(&s_cs) ||
-                s_cs.entered != s_last_entered) {
-                s_content.out = false;
-                render_shell(&s_cs, &s_content);
-                s_last_entered = s_cs.entered;
-                s_shell_dirty = false;
-            }
-            break;
-        case ST_A_OUT:
-            /* screen is DISPOFF; nothing to paint */
-            break;
-        }
-        s_last_state = sm_state(&s_sm);
 
         vTaskDelay(pdMS_TO_TICKS(LOOP_MS));
     }
@@ -200,15 +369,9 @@ void app_main(void)
 
     ESP_ERROR_CHECK(bsp_display_init());
 #if CONFIG_MOCHI_DEBUG_DUMP
-    /* visual loop: wrap the esp_lcd port with the MODP streaming port so
-     * every boot-scene band is captured (armed; auto-disarms after the
-     * boot scenes when MOCHI_DUMP_ON_BOOT).
-     * MUST come after bsp_display_init(): render_port_capture() resolves
-     * render_port_esp_lcd(), which registers the SPI color-trans-done
-     * callback on bsp_display_io(). Attached before the panel existed it
-     * got a NULL io handle, never retried, and every flush_wait degraded
-     * to a 2 ms guess (VISLOOP round 1, 171 ms). render_init() only
-     * attaches its own default port when none is attached yet. */
+    /* wrap the esp_lcd port with the MODP streaming port BEFORE render_init:
+     * capture resolves render_port_esp_lcd(), which registers the SPI
+     * color-trans-done callback on bsp_display_io() (must exist already). */
     render_attach_port(render_port_capture());
 #endif
     render_init();
@@ -217,21 +380,18 @@ void app_main(void)
     if (bsp_battery_init() != ESP_OK) {
         ESP_LOGW(TAG, "fuel gauge init failed; battery readout disabled");
     }
+    s_battery_pct = bsp_battery_pct();
 
     if (!mochi_button_init()) {
         ESP_LOGE(TAG, "button init failed; navigation disabled");
     }
 
-    /* restore the latest postcard from NVS (validated; bad blob ignored) */
+    /* BLE card sync (unchanged contract): stored seq only; V1 shows no
+     * postcard, the blob stays in NVS untouched (AC-18). */
     uint8_t blob[SYNC_CARD_MAX];
     size_t len = sizeof(blob);
     uint32_t stored_seq = 0;
-    s_content.has_postcard =
-        mochi_ble_load_stored(blob, &len, &stored_seq) &&
-        cf_unpack(blob, len, &s_content.post) == 0;
-    s_content.seq = stored_seq;
-    s_content.battery = bsp_battery_pct();
-
+    (void)mochi_ble_load_stored(blob, &len, &stored_seq);
     sync_init(&s_sync, mochi_ble_io(), stored_seq);
     if (mochi_ble_start(&s_sync) != ESP_OK) {
         ESP_LOGE(TAG, "BLE start failed; sync disabled for this boot");
@@ -243,26 +403,28 @@ void app_main(void)
         bsp_panel_off,
     };
     power_init(&pio);
-    sm_reset(&s_sm);           /* boot -> C face, lit */
-    face_init(&s_face);
-    s_cs_inited = false;
-    s_face_dirty = true;
 
-#if CONFIG_MOCHI_DEBUG_COLORPAGE
-    /* scene 1: 5-color self-test page (host decoder judges byte swap from
-     * the dump; a photo of the same page judges panel polarity). */
+#if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DEBUG_COLORPAGE
+    /* optional first scene: 5-color self-test page (default n) */
     render_colorpage();
+    capture_end_scene();
+#endif
+
+    /* AC-01/02/03: restore last_card once, before the first render */
+    ch_io_t io = { sm_log, NULL, sm_save_last_card, NULL };
+    ch_init(&s_ctx, &io);
+    uint8_t sel = 0;
+    ch_restore_t reason = read_last_card(&sel);
+    ch_out_t boot_out;
+    ch_boot(&s_ctx, reason, sel, now_ms(), &boot_out);
+    apply_out(&boot_out);            /* first Home render = v1_boot_home */
+
 #if CONFIG_MOCHI_DEBUG_DUMP
-    capture_end_scene();
-#endif
-#endif
-
-    render_face(&s_face);
-
-#if CONFIG_MOCHI_DUMP_ON_BOOT
-    /* scene 2 closed; boot dump complete, console back to logs only */
-    capture_end_scene();
+    capture_end_scene();             /* close v1_boot_home */
+    capture_v1_scenes();             /* 10 scenes in manifest scene_order */
     capture_disarm();
+    /* the console dump is done; show the real screen again */
+    render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS, s_battery_pct);
 #endif
 
     if (xTaskCreate(app_task, "mochi_app", 4096, NULL, 5, NULL) != pdPASS) {

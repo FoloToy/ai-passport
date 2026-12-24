@@ -33,4 +33,37 @@ menu "Mochi companion app"
             lets the host decoder auto-judge RGB565 byte swap; a photo of it
             judges panel polarity (INVERT_COLOR / MADCTL / BGR) and optics.
 
+    choice MOCHI_FAULT_LAST_CARD
+        prompt "last_card NVS fault injection (debug only, SPEC 7.5-2)"
+        default MOCHI_FAULT_LAST_CARD_NONE
+        help
+            Injects one bad last_card path on the boot flow so AC-03 /
+            AC-16 reproduce from the serial log. Never enable in release.
+
+        config MOCHI_FAULT_LAST_CARD_NONE
+            bool "none"
+        config MOCHI_FAULT_LAST_CARD_MISSING
+            bool "missing: first read reports NOT_FOUND"
+        config MOCHI_FAULT_LAST_CARD_GARBAGE
+            bool "garbage: first read returns value 0x02 (>=2 fallback)"
+        config MOCHI_FAULT_LAST_CARD_READ_ERROR
+            bool "read_error: first read fails"
+        config MOCHI_FAULT_LAST_CARD_WRITE_FAIL_ONCE
+            bool "write_fail_once: first last_card commit fails once"
+    endchoice
+
+    config MOCHI_KEY_SCRIPT_ENABLE
+        bool "Inject a compile-time key script into the app input (debug)"
+        depends on MOCHI_DEBUG_DUMP
+        default n
+        help
+            SPEC 7.5-3: replays a fixed key sequence through the app input
+            path so the 10.4 cases reproduce from the serial log. The time
+            base is the first app task tick after boot.
+
+    config MOCHI_KEY_SCRIPT
+        string "Key script: ms:EV,ms:EV,... (EV=UP|DOWN|OK|LONG_OK)"
+        depends on MOCHI_KEY_SCRIPT_ENABLE
+        default "200:DOWN,800:UP,1600:OK,2600:LONG_OK"
+
 endmenu
