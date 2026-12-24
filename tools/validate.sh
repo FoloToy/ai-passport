@@ -99,6 +99,15 @@ run_static_checks() {
             tests/test_key_guard.c -o "${test_dir}/test_key_guard"
         "${test_dir}/test_key_guard"
     fi
+    # CARDHOME-V1 pure-logic state machine (SPEC v0.6 §7.1/§7.2/§7.4):
+    # gesture matrix, animation window (AC-08/09), HAPPY, NVS last_card,
+    # idle power timing (AC-17). No ESP-IDF, no renderer.
+    if [[ -f tests/test_cardhome_sm.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            tests/test_cardhome_sm.c main/cardhome_sm.c \
+            -o "${test_dir}/test_cardhome_sm"
+        "${test_dir}/test_cardhome_sm"
+    fi
     # CARDHOME-V1 renderer (SPEC v0.5): layout AC-06/AC-08 numbers, the
     # render_port contract (exclusive ends, contiguous w*rows, wire order,
     # DMA reuse, counted errors) and the 10 host-golden scenes.

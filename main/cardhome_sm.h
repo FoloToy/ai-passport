@@ -1,0 +1,148 @@
+/* cardhome_sm.h - CARDHOME-V1 pure-logic UI state machine (SPEC v0.6).
+ *
+ * Platform-neutral: no ESP-IDF, no LVGL, no rendering. The device loop
+ * (main.c) feeds key events + a millisecond clock and applies the returned
+ * render / power requests; the host test (tests/test_cardhome_sm.c) drives
+ * the same code with a fake clock and a fake NVS port.
+ *
+ * Contracts implemented here (SPEC §7.1 / §7.2 / §7.4, FLOW §4):
+ *   - gesture x state matrix: HOME_FACE / HOME_POKEMCP / HOME_ANIM /
+ *     CARD_FACE / CARD_POKEMCP (UP/DOWN wrap, OK open, LONG_OK noop/back)
+ *   - animation window (AC-08 / AC-09): select -> 3 intermediate frames
+ *     e=45/90/135 -> commit on the first tick with elapsed >= 180 ms after
+ *     all three frames were drawn; keys arriving inside the window are
+ *     queued and drained (key + dropped pair, FIFO) on the commit tick
+ *     before the commit line
+ *   - HAPPY sub-state on CARD_FACE (900 ms, restart on key, abort on back)
+ *   - idle power layer: 60 s DIM, 180 s OFF; DIM key restores light and is
+ *     applied; OFF key only wakes to HOME_<sel> and is consumed
+ *   - NVS last_card: boot classification (ok/missing/garbage/read_error),
+ *     write only on commit when the value differs (ok/same/failed)
+ *   - log lines exactly as SPEC §7.4 (no TAG prefix here; the device log
+ *     callback adds it)
+ *
+ * Symbol names deliberately avoid the release-ELF forbidden substrings
+ * (SPEC §7.5-4: v1_ / capture / modp_ / fault).
+ */
+#ifndef CARDHOME_SM_H
+#define CARDHOME_SM_H
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+
+#define CH_T_DIM_MS     60000u   /* idle -> DIM (AC-17)                  */
+#define CH_T_OFF_MS     180000u  /* idle -> OFF (AC-17)                  */
+#define CH_T_HAPPY_MS   900u     /* Face page HAPPY burst (AC-11)        */
+#define CH_T_ANIM_MS    180u     /* animation nominal T (AC-08)          */
+#define CH_ANIM_FRAMES  3u       /* intermediate frames e=45/90/135      */
+#define CH_ANIM_E_STEP  45       /* contract sample points (AC-08(a))    */
+#define CH_ANIM_Q_MAX   16u      /* same depth as the app_button ring    */
+
+typedef enum {
+    CH_EV_UP = 0,
+    CH_EV_DOWN,
+    CH_EV_OK,
+    CH_EV_LONG_OK
+} ch_event_t;
+
+typedef enum {
+    CH_ST_HOME_FACE = 0,
+    CH_ST_HOME_POKEMCP,
+    CH_ST_HOME_ANIM,
+    CH_ST_CARD_FACE,
+    CH_ST_CARD_POKEMCP
+} ch_state_t;
+
+typedef enum {
+    CH_PWR_ON = 0,
+    CH_PWR_DIM,
+    CH_PWR_OFF
+} ch_power_t;
+
+typedef enum {
+    CH_RESTORE_OK = 0,
+    CH_RESTORE_MISSING,
+    CH_RESTORE_GARBAGE,
+    CH_RESTORE_READ_ERROR
+} ch_restore_t;
+
+/* platform-neutral NVS read result (main.c maps esp_err_t onto this) */
+typedef enum {
+    CH_NVS_OK = 0,
+    CH_NVS_NOT_FOUND,
+    CH_NVS_TYPE_MISMATCH,
+    CH_NVS_LEN_MISMATCH,
+    CH_NVS_READ_ERROR
+} ch_nvs_res_t;
+
+typedef enum {
+    CH_RENDER_NONE = 0,
+    CH_RENDER_HOME,          /* render_home(from, to, e, battery_pct)   */
+    CH_RENDER_FACE_CARD,     /* render_face_card()                      */
+    CH_RENDER_POKEMCP_CARD   /* render_pokemcp_card()                   */
+} ch_render_kind_t;
+
+typedef struct {
+    ch_render_kind_t kind;
+    int from, to, e;
+} ch_render_t;
+
+/* ports: log sink + last_card writer (host tests inject fakes) */
+typedef struct {
+    void (*log)(void *user, const char *line);
+    void *log_user;
+    bool (*save_last_card)(void *user, uint8_t value);
+    void *nvs_user;
+} ch_io_t;
+
+typedef struct {
+    ch_io_t io;
+    ch_state_t state;
+    uint8_t sel;             /* 0 Face, 1 PokeMCP                       */
+    uint8_t entered;         /* 0 home, 1 card page                     */
+    ch_power_t power;
+    uint32_t idle_ms;
+    /* animation window */
+    uint8_t anim_from, anim_to;
+    uint32_t anim_elapsed_ms;
+    uint8_t anim_frames;     /* intermediate frames already drawn (0..3)*/
+    ch_event_t anim_q[CH_ANIM_Q_MAX];
+    uint8_t anim_q_n;
+    /* HAPPY sub-state (CARD_FACE) */
+    bool happy;
+    uint32_t happy_left_ms;
+    /* NVS: last value known to be stored (-1 = unknown) */
+    int8_t saved_sel;
+    /* tick clock */
+    uint32_t last_tick_ms;
+    bool ticked;
+} ch_ctx_t;
+
+/* requests for the caller after one tick (last render request wins) */
+typedef struct {
+    ch_render_t render;
+    bool power_set;
+    ch_power_t power;
+} ch_out_t;
+
+const char *ch_state_name(ch_state_t st);
+const char *ch_event_name(ch_event_t ev);
+
+/* AC-03: classify a last_card read into sel + restore reason. */
+ch_restore_t ch_classify_last_card(ch_nvs_res_t res, size_t len, uint8_t value,
+                                   uint8_t *out_sel);
+
+void ch_init(ch_ctx_t *c, const ch_io_t *io);
+
+/* Boot restore (AC-01/02/03): sets sel/state, logs `ui: restored ...`,
+ * requests the settled HOME_<sel> frame (no animation) and power ON. */
+void ch_boot(ch_ctx_t *c, ch_restore_t reason, uint8_t value, uint32_t now_ms,
+             ch_out_t *out);
+
+/* One 50 ms tick: events drained from the key ring at tick start (FIFO),
+ * now_ms = monotonic milliseconds. */
+void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
+             ch_out_t *out);
+
+#endif
