@@ -475,7 +475,7 @@ static void draw_status_bar(uint8_t pct)
     if (iw < 1) {
         iw = 1;
     }
-    fill_rect(201, 18, (int16_t)iw, 5, V1_COL_INK);
+    fill_rect(201, 18, (int16_t)iw, 6, V1_COL_INK);
 }
 
 static void draw_footer(const char *s)
