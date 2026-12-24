@@ -380,11 +380,12 @@ static uint8_t key_script_inject(ch_event_t *evs, uint8_t n, uint32_t t_ms)
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
 /* manifest.json scene_order (14 acceptance scenes, SPEC v1.1 §5.1): two
- * settled Home frames, 10 animation frames and the two card pages.  The
- * animation frames are produced by the band-compose partial sequence
- * (AC-17 ②: full settled `from` frame -> partial e=33..165), so the L1
- * dump also verifies the partial path.  The boot render itself was already
- * closed as v11_boot_home before this table runs. */
+ * settled Home frames, 10 animation frames and the two card pages.  Each
+ * animation scene is the full settled `from` frame followed by one
+ * band-compose partial frame (AC-17 ②), so every scene is self-contained
+ * on the decoder's 0x0000 canvas and the L1 dump also verifies the
+ * partial path.  The boot render itself was already closed as
+ * v11_boot_home before this table runs. */
 static const struct {
     uint8_t kind;       /* 0 home full, 1 face page, 2 pokemcp page, 3 home partial */
     uint8_t from, to;
@@ -420,17 +421,15 @@ static void capture_v11_scenes(void)
         } else if (kind == 2) {
             render_pokemcp_card();
         } else {
-            /* AC-17 ②: the first frame of a run opens on the full settled
-             * `from` frame, painted with the capture stream off so the
-             * dump scene carries only the partial path's band draws. */
-            bool new_run = (i == 0) || s_v11_scenes[i - 1].kind != 3 ||
-                           s_v11_scenes[i - 1].from != from ||
-                           s_v11_scenes[i - 1].to != to;
-            if (new_run) {
-                capture_set_armed(false);
-                render_home(from, from, V1_ANIM_T_MS, s_battery_pct);
-                capture_set_armed(true);
-            }
+            /* AC-17 ②: every animation scene is a self-contained partial
+             * redraw sequence -- the settled `from` frame in full, then the
+             * band-compose partial frame `e` in the same scene.  The
+             * decoder starts every scene canvas at 0x0000, so the base
+             * frame must be part of the scene (RAK4-M2-01: a scene that
+             * carried only the 26 dirty bands left the footer and status
+             * rows 0x0000 and failed L1 gate 1/2).  The last draws of the
+             * scene are still the partial path's dirty bands. */
+            render_home(from, from, V1_ANIM_T_MS, s_battery_pct);
             render_home_partial(from, to, e, s_battery_pct);
         }
         capture_end_scene();

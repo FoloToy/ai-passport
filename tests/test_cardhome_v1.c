@@ -15,6 +15,12 @@
  *   - all 14 acceptance scenes render with zero draw errors; the 10
  *     animation scenes go through the partial path (same sequence as the
  *     device debug dump, AC-17 ②)
+ *   - AC-17 ② / RAK4-M2-01: every acceptance scene is run on a FRESH
+ *     0x0000 canvas (what tools/dump_decode.py gives each MODP scene) with
+ *     the device debug-dump sequence, and must equal the full-frame
+ *     reference frame pixel for pixel (0 px).  An animation scene that is
+ *     not self-contained (e.g. only its 26 dirty bands) fails here: the
+ *     footer hint and status rows would stay 0x0000.
  * With an output directory argument it also writes the 14 host-golden
  * candidate `.raw` files (240x320 big-endian RGB565, <scene_id>.raw) in
  * manifest scene_order plus `v11_boot_home.raw` (sibling), for the freeze
@@ -369,6 +375,49 @@ static const scene_t s_scenes[14] = {
     { "v11_pokemcp_card",        2, 0, 0, 0   },
 };
 
+/* decoder canvas: every scene starts at 0x0000 (tools/dump_decode.py) */
+static void clear_canvas(void)
+{
+    memset(s_canvas, 0, sizeof(s_canvas));
+    s_draws = 0;
+    s_draw_px = 0;
+}
+
+/* the device debug-dump sequence for one scene (same calls as
+ * main.c capture_v11_scenes, AC-17 ②); an animation scene is the full
+ * settled `from` frame plus the band-compose partial frame in ONE scene */
+static void device_scene(const scene_t *s)
+{
+    if (s->kind == 0) {
+        render_home(s->from, s->to, s->e, 98);
+    } else if (s->kind == 1) {
+        render_face_card();
+    } else if (s->kind == 2) {
+        render_pokemcp_card();
+    } else {
+        render_home(s->from, s->from, V1_ANIM_T_MS, 98);
+        s_draws = 0;
+        s_draw_px = 0;
+        render_home_partial(s->from, s->to, s->e, 98);
+        printf("INFO dump scene %s partial draws=%lu px=%lu\n", s->scene_id,
+               (unsigned long)s_draws, (unsigned long)s_draw_px);
+        expect(s_draws > 0 && s_draws <= 40 && s_draw_px == s_draws * W * 8,
+               "animation scene came from the banded partial path");
+    }
+}
+
+/* the full-frame golden reference for a scene */
+static void full_frame_reference(const scene_t *s)
+{
+    if (s->kind == 1) {
+        render_face_card();
+    } else if (s->kind == 2) {
+        render_pokemcp_card();
+    } else {
+        render_home(s->from, s->to, s->e, 98);
+    }
+}
+
 int main(int argc, char **argv)
 {
     const char *outdir = (argc > 1) ? argv[1] : NULL;
@@ -387,38 +436,29 @@ int main(int argc, char **argv)
     s_draw_px = 0;
     for (int i = 0; i < 14; i++) {
         const scene_t *s = &s_scenes[i];
+        char msg[128];
+        /* decoder semantics (AC-17 ② / RAK4-M2-01): each MODP scene starts
+         * its canvas at 0x0000 and paints only the bands streamed inside
+         * that scene, so the device sequence has to make every scene
+         * self-contained. */
+        clear_canvas();
         s_draws = 0;
         s_draw_px = 0;
-        if (s->kind == 0) {
-            render_home(s->from, s->to, s->e, 98);
-        } else if (s->kind == 1) {
-            render_face_card();
-        } else if (s->kind == 2) {
-            render_pokemcp_card();
-        } else {
-            /* same sequence as the device debug dump (AC-17 ②): the first
-             * frame of a run opens on the full settled `from` frame */
-            bool new_run = (i == 0) || s_scenes[i - 1].kind != 3 ||
-                           s_scenes[i - 1].from != s->from ||
-                           s_scenes[i - 1].to != s->to;
-            if (new_run) {
-                s_draws = 0;
-                render_home(s->from, s->from, 180, 98);
-            }
-            s_draws = 0;
-            s_draw_px = 0;
-            render_home_partial(s->from, s->to, s->e, 98);
-            expect(s_draws > 0 && s_draws <= 40 && s_draw_px == s_draws * W * 8,
-                   "animation scene came from the banded partial path");
-        }
-        char msg[96];
+        device_scene(s);
         snprintf(msg, sizeof(msg), "%s drew", s->scene_id);
         expect(s_draws > 0, msg);
         snprintf(msg, sizeof(msg), "%s draw errors", s->scene_id);
         expect(render_draw_error_count() == 0, msg);
+        memcpy(s_snap[0], s_canvas, sizeof(s_canvas));
         if (outdir != NULL) {
             write_raw(outdir, s->scene_id);
         }
+        clear_canvas();
+        full_frame_reference(s);
+        snprintf(msg, sizeof(msg),
+                 "AC-17 2 dump scene %s: fresh 0x0000 canvas + device sequence"
+                 " == full frame", s->scene_id);
+        expect(diff_snap(0) == 0, msg);
     }
     if (outdir != NULL) {
         /* §7.7 D7: v11_boot_home is a sibling file, not a scene_order entry;
@@ -469,6 +509,6 @@ int main(int argc, char **argv)
         printf("FAILED %d\n", s_fails);
         return 1;
     }
-    printf("PASS test_cardhome_v1 (14 scenes, layout v1.1 AC-01/02, AC-17 partial 0 px diff)\n");
+    printf("PASS test_cardhome_v1 (14 scenes, layout v1.1 AC-01/02, AC-17 partial 0 px diff, dump scenes on fresh 0x0000 canvas)\n");
     return 0;
 }

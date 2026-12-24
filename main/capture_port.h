@@ -21,12 +21,6 @@ void capture_end_scene(void);
  * console). The boot dump disarms itself after the boot scenes. */
 void capture_disarm(void);
 
-/* Quiet arm/disarm switch (no log line, counters untouched): the V1.1
- * debug dump paints the uncaptured full `from` base frame of a partial
- * redraw sequence with the stream off so its dump scene carries only the
- * dirty-band draws of the partial path (SPEC v1.1 AC-17 ②). */
-void capture_set_armed(bool armed);
-
 /* Diagnostics for the boot log: frames streamed / skipped. */
 uint32_t capture_frames_sent(void);
 uint32_t capture_frames_skipped(void);
