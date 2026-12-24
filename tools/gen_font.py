@@ -4,7 +4,7 @@
 Rasters the UI subset of Noto Sans TC (fonts/notosanstc-400.woff2, shipped
 in shared/sprint1_firmware/fonts) at 16 px into 1-bpp packed glyphs and
 emits the complete C file: sorted lookup table + UTF-8 decoder + blitter
-that draws through app_render.c's font_ui_paint_run() bridge.
+that app_render.c composes into its band buffer.
 
 Charset: tools/charset_ui.txt (UI strings) + ASCII 0x20..0x7E. Anything
 else renders as a tofu box.
@@ -27,7 +27,6 @@ PX = 16          # pixel size
 LINE_H = 18      # cell height (glyphs hang from baseline 14)
 BASELINE = 14
 CJK_ADV = 16     # fullwidth advance
-BG_COL = "0x1083u"   # #14121A card interior (COL_CARD_BG in app_render.c)
 
 
 def build_charset():
@@ -94,15 +93,14 @@ HEADER = """\
 //
 // Subset bitmap font (Noto Sans TC 400 @ {px}px, 1-bpp): tools/
 // charset_ui.txt + ASCII. Out-of-subset codepoints render as a tofu box.
-// Draws exclusively through font_ui_paint_run() (app_render.c), i.e. the
-// same render_port spans the whole renderer regression suite guards.
+// Text is composed into the caller's 8-row band buffer (font_ui_compose;
+// app_render.c flushes each band through the render port), so one text
+// line costs one draw per band with ink instead of one per glyph row run.
 #include "font_ui.h"
 
 #include <stddef.h>
 #include <string.h>
 
-/* opaque text background = card interior (#14121A) */
-#define FONT_UI_BG_COL {bg}
 #define FONT_LINE_H {lh}
 
 typedef struct {{
@@ -171,37 +169,62 @@ static uint32_t utf8_next(const char *s, size_t *adv_bytes)
     return cp;
 }}
 
-/* hollow box for out-of-subset characters */
-static void tofu(int16_t x, int16_t y, uint16_t col)
+/* one glyph pixel into the band buffer, clipped to the band rectangle */
+static int16_t band_put(uint16_t *dst, int16_t bx, int16_t by, int16_t bw,
+                        int16_t rows, int16_t px, int16_t py, uint16_t col)
 {{
-    font_ui_paint_run(x + 1, y + 2, 14, col);
-    font_ui_paint_run(x + 1, y + 15, 14, col);
-    for (int16_t r = 3; r < 15; r++) {{
-        font_ui_paint_run(x + 1, y + r, 1, col);
-        font_ui_paint_run(x + 14, y + r, 1, col);
+    if (px < bx || px >= bx + bw || py < by || py >= by + rows) {{
+        return 0;
     }}
+    dst[(int32_t)(py - by) * bw + (px - bx)] = col;
+    return 1;
 }}
 
-void font_ui_text(int16_t x, int16_t y, const char *utf8, uint16_t col,
-                  unsigned flags)
+/* pen advance sum (px); an out-of-subset codepoint counts as a 16 px
+ * tofu cell, exactly what font_ui_compose() advances by. */
+int16_t font_ui_text_width(const char *utf8)
 {{
+    int16_t w = 0;
     if (utf8 == NULL) {{
-        return;
+        return 0;
+    }}
+    for (const char *p = utf8; *p != '\\0';) {{
+        size_t n;
+        uint32_t cp = utf8_next(p, &n);
+        p += n;
+        if (cp == 0 || cp < 0x20u || cp == '\\n') {{
+            continue;
+        }}
+        const glyph_t *g = glyph_of(cp);
+        w = (int16_t)(w + ((g != NULL) ? g->adv : 16));
+    }}
+    return w;
+}}
+
+/* Compose the glyph pixels of `utf8` (pen origin x, y = top of the
+ * {px} px cell, baseline y+{baseline}) that fall inside the screen
+ * rectangle [bx, bx+bw) x [by, by+rows) into dst (row-major, bw*rows
+ * pixels). Returns the number of pixels written; the caller skips bands
+ * that got none, so a text line costs one draw per band with ink. */
+int16_t font_ui_compose(int16_t x, int16_t y, const char *utf8, uint16_t col,
+                        uint16_t *dst, int16_t bx, int16_t by, int16_t bw,
+                        int16_t rows)
+{{
+    int16_t written = 0;
+    if (utf8 == NULL || dst == NULL || bw <= 0 || rows <= 0) {{
+        return 0;
     }}
     int16_t pen = x;
     for (const char *p = utf8; *p != '\\0';) {{
         size_t n;
         uint32_t cp = utf8_next(p, &n);
         p += n;
-        if (n == 0) {{
-            break;
-        }}
         if (cp == 0) {{
             continue;             /* invalid byte: skip, keep going */
         }}
         if (cp == '\\n') {{
             pen = x;
-            y += FONT_LINE_H;
+            y = (int16_t)(y + FONT_LINE_H);
             continue;
         }}
         if (cp < 0x20u) {{
@@ -209,39 +232,39 @@ void font_ui_text(int16_t x, int16_t y, const char *utf8, uint16_t col,
         }}
         const glyph_t *g = glyph_of(cp);
         if (g == NULL) {{
-            tofu(pen, y, col);    /* degrade, never break the layout */
-            pen += 16;
+            /* hollow 14x14 box: degrade, never break the layout */
+            for (int16_t r = 2; r < 16; r++) {{
+                for (int16_t c = 1; c < 15; c++) {{
+                    if (r == 2 || r == 15 || c == 1 || c == 14) {{
+                        written = (int16_t)(written + band_put(dst, bx, by, bw,
+                                          rows, (int16_t)(pen + c),
+                                          (int16_t)(y + r), col));
+                    }}
+                }}
+            }}
+            pen = (int16_t)(pen + 16);
             continue;
         }}
-        if (!(flags & FONT_UI_NO_BG)) {{
-            /* opaque mode: paint the cell background behind the glyph */
-            for (int16_t r = 0; r < FONT_LINE_H; r++) {{
-                font_ui_paint_run(pen, y + r, g->adv, FONT_UI_BG_COL);
-            }}
-        }}
         int16_t gw = g->w, gh = g->h;
-        int16_t gx = pen + g->x0, gy = y + g->y0;
+        int16_t gx = (int16_t)(pen + g->x0), gy = (int16_t)(y + g->y0);
         for (int16_t r = 0; r < gh; r++) {{
+            if (gy + r < by || gy + r >= by + rows) {{
+                continue;
+            }}
             /* glyph rows are packed bits, MSB first, inside s_bits */
-            int16_t run_start = -1;
-            for (int16_t cx = 0; cx <= gw; cx++) {{
-                int on = 0;
-                if (cx < gw) {{
-                    uint32_t bit = (uint32_t)g->off +
-                                   (uint32_t)r * gw + (uint32_t)cx;
-                    on = (s_bits[bit >> 3] >> (7 - (bit & 7))) & 1;
-                }}
-                if (on && run_start < 0) {{
-                    run_start = cx;
-                }} else if (!on && run_start >= 0) {{
-                    font_ui_paint_run(gx + run_start, gy + r,
-                                      cx - run_start, col);
-                    run_start = -1;
+            for (int16_t c = 0; c < gw; c++) {{
+                uint32_t bit = (uint32_t)g->off +
+                               (uint32_t)r * (uint32_t)gw + (uint32_t)c;
+                if ((s_bits[bit >> 3] >> (7 - (bit & 7))) & 1) {{
+                    written = (int16_t)(written + band_put(dst, bx, by, bw,
+                                      rows, (int16_t)(gx + c),
+                                      (int16_t)(gy + r), col));
                 }}
             }}
         }}
-        pen += g->adv;
+        pen = (int16_t)(pen + g->adv);
     }}
+    return written;
 }}
 """
 
@@ -287,8 +310,8 @@ def main():
                       cp=g["cp"], adv=g["adv"], w=g["w"], h=g["h"],
                       x0=max(-128, min(127, g["x0"])),
                       y0=max(-128, min(127, g["y0"])), off=off))
-    src = HEADER.format(px=PX, bg=BG_COL, lh=LINE_H) + "\n".join(gl) + "\n"
-    src += BLIT.format(bits=bits_c)
+    src = HEADER.format(px=PX, baseline=BASELINE, lh=LINE_H) + "\n".join(gl) + "\n"
+    src += BLIT.format(bits=bits_c, px=PX, baseline=BASELINE)
     open(OUT, "w").write(src)
     total = sum(g["adv"] for g in glyphs)
     print(f"font_ui.c: {len(glyphs)} glyphs, bitmap {len(rows_bytes)} B, "
