@@ -376,6 +376,12 @@ void app_main(void)
      * capture resolves render_port_esp_lcd(), which registers the SPI
      * color-trans-done callback on bsp_display_io() (must exist already). */
     render_attach_port(render_port_capture());
+#if !CONFIG_MOCHI_DUMP_ON_BOOT
+    /* DEBUG_DUMP without the boot dump (SPEC §7.5-1 Kconfig gate): the
+     * capture port boots armed, so disarm before the first draw - nothing
+     * is captured or streamed (re-arming is not part of V1). */
+    capture_disarm();
+#endif
 #endif
     render_init();
 
@@ -407,7 +413,7 @@ void app_main(void)
     };
     power_init(&pio);
 
-#if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DEBUG_COLORPAGE
+#if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DEBUG_COLORPAGE && CONFIG_MOCHI_DUMP_ON_BOOT
     /* optional first scene: 5-color self-test page (default n) */
     render_colorpage();
     capture_end_scene();
@@ -422,7 +428,7 @@ void app_main(void)
     ch_boot(&s_ctx, reason, sel, now_ms(), &boot_out);
     apply_out(&boot_out);            /* first Home render = v1_boot_home */
 
-#if CONFIG_MOCHI_DEBUG_DUMP
+#if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
     capture_end_scene();             /* close v1_boot_home */
     capture_v1_scenes();             /* 10 scenes in manifest scene_order */
     capture_disarm();
