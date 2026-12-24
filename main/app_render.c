@@ -1,21 +1,19 @@
-// app_render.c - direct renderer for the Mochi card shell + face.
+// app_render.c - CARDHOME-V1 direct renderer (SPEC v0.5).
 //
-// All scenes (C face, B cards, debug color page) are composed from span
-// fills pushed through an injectable render_port (render_port.h). On the
-// device the port wraps esp_lcd_panel_draw_bitmap and the 8-row band
-// buffer s_band; host tests drive the same code against a mock surface
-// (DEF-20261222-LCD-01, tests/test_render_port.c + visual loop L0 in
-// tests/test_render_golden.c).
+// Everything is painted through an injectable render_port (render_port.h):
+// the device port wraps esp_lcd_panel_draw_bitmap, host tests drive the
+// same code against a canvas port (no drawing logic is stubbed).
 //
-// 2026-12-23 note: this file was rebuilt after an accidental working-tree
-// loss. The band pipeline, isqrt, face and card scene code are the
-// reviewed fix1 implementations; fill_rr's span-run merge, icon_draw and
-// vname were rewritten to the same geometry contracts (corner spans are
-// exact, runs are merged per equal inset) since their exact bodies were
-// not recoverable. Golden images must be regenerated from THIS build.
+// Drawing rules kept from the DEF-20261222-LCD-01 fix: 8-row band buffer
+// s_band (3.75 KB, no framebuffer), RGB565 byte swap per pixel, exclusive
+// end coordinates, contiguous w*rows spans, flush_wait before buffer reuse,
+// draw errors counted (never swallowed).
+//
+// Text goes through font_ui_compose(): each text line fills only its own
+// horizontal window with the flat colour behind it, composes the glyphs of
+// one 8-row band and issues one draw per band that got ink.
 #include "app_render.h"
 
-#include "fw_types.h"
 #include "font_ui.h"
 #include "render_port.h"
 
@@ -25,10 +23,14 @@
 
 static const char *TAG = "render";
 
-#define BAND_ROWS 8
-static uint16_t s_band[FW_SCREEN_W * BAND_ROWS];   /* 240*8*2 = 3.75 KB */
-static const render_port_t *s_port;                /* mock-injectable surface */
-static uint32_t s_draw_err;                        /* failed draw_bitmap calls */
+#define BAND_ROWS    8
+#define TEXT_CELL_H  16     /* glyph cell rows y..y+15 */
+#define SCREEN_W     240
+#define SCREEN_H     320
+
+static uint16_t s_band[SCREEN_W * BAND_ROWS];   /* 240*8*2 = 3.75 KB */
+static const render_port_t *s_port;             /* mock-injectable surface */
+static uint32_t s_draw_err;                     /* failed draw / flush timeouts */
 
 void render_attach_port(const render_port_t *port)
 {
@@ -40,51 +42,34 @@ uint32_t render_draw_error_count(void)
     return s_draw_err;
 }
 
-/* RGB565 palette (precomputed) */
-#define COL_BG      0x0862u   /* #0E0E14 backdrop                    */
-#define COL_CARD_BG 0x1083u   /* #14121A card interior                */
-#define COL_PREP    0x2CF1u   /* #2E9E8F teal (prep card)            */
-#define COL_POST    0xED07u   /* #E8A33D amber (postcard card)       */
-#define COL_STAT    0x7B5Bu   /* #7C6BD9 violet (status card)        */
-#define COL_CREAM   0xF718u   /* #F2E3C6 face body                   */
-#define COL_DARK    0x0000u
-#define COL_WHITE   0xFFFFu
-#define COL_GRAY    0x630Cu   /* dim text                            */
-#define COL_ACCENT  0xF800u   /* progress fill                       */
-#define COL_BLUSH   0xFD18u   /* pink blush                          */
+/* ST7789 reads big-endian RGB565 off the wire; the colour constants are
+ * logical RGB565. fill_rows() swaps on the way out and font_ui_compose()
+ * gets the already-swapped colour. */
+static uint16_t wire_of(uint16_t col)
+{
+    return (uint16_t)((col << 8) | (col >> 8));
+}
 
 /* --------------------------- primitive fills ----------------------------- */
 
 static void fill_rows(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t col)
 {
     if (s_port == NULL || w <= 0 || h <= 0 || x < 0 || y < 0 ||
-        x + w > FW_SCREEN_W || y + h > FW_SCREEN_H) {
+        x + w > SCREEN_W || y + h > SCREEN_H) {
         return;
     }
-    /* ST7789 reads big-endian RGB565 off the wire; the host buffer is LE.
-     * (The LVGL path gets this via its flush swap_bytes flag; raw
-     * esp_lcd_panel_draw_bitmap does not swap.) */
-    uint16_t wire = (uint16_t)((col << 8) | (col >> 8));
+    uint16_t wire = wire_of(col);
     for (int16_t yy = 0; yy < h; yy += BAND_ROWS) {
         int16_t rows = (h - yy < BAND_ROWS) ? (int16_t)(h - yy) : BAND_ROWS;
-        /* draw_bitmap expects w*rows CONTIGUOUS pixels, not a fixed
-         * 240-stride band row: stepping by w keeps every narrow span
-         * (160 px face, 16 px eyes, text runs) aligned.
-         * w*rows <= FW_SCREEN_W * BAND_ROWS == sizeof(s_band)/2, safe. */
+        /* draw_bitmap wants w*rows CONTIGUOUS pixels (w*rows <= 240*8). */
         for (int16_t r = 0; r < rows; r++) {
             for (int16_t i = 0; i < w; i++) {
                 s_band[r * w + i] = wire;
             }
         }
-        /* End coordinates are EXCLUSIVE: the ST7789 driver sends
-         * (x_end - x_start) * (y_end - y_start) pixels and programs
-         * CASET/RASET to end-1. Inclusive ends lost the last row/column
-         * of every span and rejected all 1 px draws outright.
-         * The return value is checked (never silently swallowed); the
-         * SPI color transfer is queued DMA, so wait for trans-done
-         * before this buffer is reused by the next band. */
-        if (!s_port->draw(s_port->ctx, x, y + yy, x + w, y + yy + rows,
-                          s_band)) {
+        /* End coordinates are EXCLUSIVE (esp_lcd convention). */
+        if (!s_port->draw(s_port->ctx, x, (int16_t)(y + yy), (int16_t)(x + w),
+                          (int16_t)(y + yy + rows), s_band)) {
             s_draw_err++;
             ESP_LOGE(TAG, "fill_rows(%d,%d %dx%d) draw failed (%lu total)",
                      (int)x, (int)(y + yy), (int)w, (int)rows,
@@ -102,19 +87,7 @@ static void fill_rect(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t col)
     fill_rows(x, y, w, h, col);
 }
 
-/* bridge for the generated font blitter (font_ui.c): one glyph row run.
- * 1 px tall spans were rejected outright before the exclusive-end fix, so
- * text exercises exactly the geometry the regression suite guards. */
-void font_ui_paint_run(int16_t x, int16_t y, int16_t w, uint16_t col)
-{
-    fill_rect(x, y, w, 1, col);
-}
-
-/* exact integer sqrt for the corner spans (r <= 48 here, v <= 48*48).
- * The old bit-hack mis-initialised its power-of-4 scan (isqrt(16)=3,
- * isqrt(100)=7) and skewed every corner row; this trivial loop is
- * obviously correct and <= 48 iterations at <= 2*48 calls per fill_rr.
- * Exposed (non-static) for the host regression suite (TC-RENDER-005). */
+/* exact integer sqrt for the corner spans (TC-RENDER-005). */
 int16_t render_isqrt32(uint32_t v)
 {
     uint32_t r = 0;
@@ -137,110 +110,93 @@ static void fill_rr(int16_t x, int16_t y, int16_t w, int16_t h,
         fill_rect(x, y, w, h, col);
         return;
     }
-    fill_rect(x, y + r, w, h - 2 * r, col);
+    fill_rect(x, (int16_t)(y + r), w, (int16_t)(h - 2 * r), col);
 
     /* corner offset for row j measured from the round edge (0..r-1) */
     int16_t span[48];
     for (int16_t j = 0; j < r; j++) {
         uint32_t dy = (uint32_t)(r - j) - 1u;          /* inner-most offset */
         uint32_t v = (uint32_t)r * (uint32_t)r - dy * dy;
-        int16_t dx = (v == 0u) ? r : (int16_t)((uint32_t)r - isqrt32(v));
+        int16_t dx = (v == 0u) ? r : (int16_t)((uint32_t)r - (uint32_t)isqrt32(v));
         if (dx > r) dx = r;
         if (dx < 0) dx = 0;
         span[j] = dx;
     }
 
-    /* merge consecutive rows with the same inset into one fill each, top
-     * rows and their mirror at the bottom. dxv <= r <= w/2, so
-     * w - 2*dxv >= 0 and the span never crosses the middle. */
     int16_t run_start = 0;
     for (int16_t j = 1; j <= r; j++) {
         if (j != r && span[j] == span[run_start]) {
             continue;
         }
         int16_t dxv = span[run_start];
-        int16_t len = j - run_start;
+        int16_t len = (int16_t)(j - run_start);
         int16_t spanw = (int16_t)(w - 2 * dxv);
         if (spanw > 0) {
-            fill_rect(x + dxv, y + run_start, spanw, len, col);
-            fill_rect(x + dxv, y + h - j, spanw, len, col);
+            fill_rect((int16_t)(x + dxv), (int16_t)(y + run_start), spanw, len, col);
+            fill_rect((int16_t)(x + dxv), (int16_t)(y + h - j), spanw, len, col);
         }
         run_start = j;
     }
 }
 
-/* card title: opaque text on the card interior (bg runs behind glyphs) */
-static void vname(int16_t x, int16_t y, const char *s, uint16_t col)
-{
-    font_ui_text(x, y, s, col, 0u);
-}
+/* ------------------------------- text ----------------------------------- */
 
-/* ------------------------------ icons ------------------------------------ */
+typedef enum { ANCHOR_LT, ANCHOR_RT, ANCHOR_MT } text_anchor_t;
 
-/* 18x18 cell glyphs drawn from primitives; decorative, single colour. */
-static void icon_draw(int16_t x, int16_t y, uint8_t icon, uint16_t col)
+/* Draw one line through the band composer. `bg` is the flat colour behind
+ * the text (card fill / panel / screen); only the horizontal text window
+ * [pen-4, pen+total+4) is rewritten, so neighbouring elements in the same
+ * rows survive. Anchors mirror the design reference: lt = x, rt = x-total,
+ * mt = x-(total+1)/2. */
+static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
+                      text_anchor_t anchor, uint16_t bg)
 {
-    switch (icon) {
-    case CF_ICON_POKEBALL: {
-        fill_rr(x + 3, y + 3, 12, 12, 6, col);
-        fill_rect(x + 3, y + 8, 12, 2, COL_CARD_BG);   /* split band */
-        fill_rect(x + 7, y + 7, 4, 4, COL_CARD_BG);    /* centre button */
-        break;
+    if (s_port == NULL) {
+        return;
     }
-    case CF_ICON_LETTER:                                  /* envelope */
-        fill_rect(x, y + 3, 18, 1, col);
-        fill_rect(x, y + 14, 18, 1, col);
-        fill_rect(x, y + 3, 1, 12, col);
-        fill_rect(x + 17, y + 3, 1, 12, col);
-        for (int16_t i = 0; i < 9; i++) {
-            fill_rect(x + i, y + 4 + i, 1, 1, col);     /* left flap  */
-            fill_rect(x + 17 - i, y + 4 + i, 1, 1, col); /* right flap */
-        }
-        break;
-    case CF_ICON_SWORDS:                                  /* crossed swords */
-        for (int16_t i = 0; i < 14; i++) {
-            fill_rect(x + 2 + i, y + 2 + i, 2, 1, col);
-            fill_rect(x + 2 + i, y + 15 - i, 2, 1, col);
-        }
-        break;
-    case CF_ICON_HEART:
-        fill_rr(x, y + 2, 9, 9, 4, col);
-        fill_rr(x + 9, y + 2, 9, 9, 4, col);
-        for (int16_t i = 0; i < 8; i++) {                /* tapering tip */
-            fill_rect(x + i, y + 10 + i, (int16_t)(18 - 2 * i), 1, col);
-        }
-        break;
-    case CF_ICON_BATTERY:
-        fill_rect(x, y + 4, 16, 1, col);
-        fill_rect(x, y + 13, 16, 1, col);
-        fill_rect(x, y + 4, 1, 10, col);
-        fill_rect(x + 15, y + 4, 1, 10, col);
-        fill_rect(x + 16, y + 7, 2, 4, col);              /* nub */
-        fill_rect(x + 3, y + 7, 8, 3, col);               /* charge bar */
-        break;
-    default: /* CF_ICON_PLANE */
-        for (int16_t i = 0; i < 10; i++) {
-            fill_rect(x + i, y + 10 - i, 2, 2, col);
-        }
-        fill_rect(x + 8, y, 4, 18, col);
-        break;
+    int16_t total = font_ui_text_width(s);
+    int16_t pen = x;
+    if (anchor == ANCHOR_RT) {
+        pen = (int16_t)(x - total);
+    } else if (anchor == ANCHOR_MT) {
+        pen = (int16_t)(x - (total + 1) / 2);
     }
-}
-
-static void progress_bar(int16_t x, int16_t y, int16_t w, uint8_t pct, uint16_t col)
-{
-    fill_rect(x, y, w, 8, COL_CARD_BG);
-    fill_rect(x, y, w, 1, COL_GRAY);
-    fill_rect(x, y + 7, w, 1, COL_GRAY);
-    fill_rect(x, y, 1, 8, COL_GRAY);
-    fill_rect(x + w - 1, y, 1, 8, COL_GRAY);
-    if (pct <= 100u) {
-        int16_t fw = (int16_t)(((int32_t)w - 4) * pct / 100);
-        fill_rect(x + 2, y + 2, fw, 4, col);
+    int16_t bx = (int16_t)(pen - 4);
+    int16_t bx1 = (int16_t)(pen + total + 4);
+    if (bx < 0) bx = 0;
+    if (bx1 > SCREEN_W) bx1 = SCREEN_W;
+    if (bx1 <= bx) {
+        return;
+    }
+    int16_t bw = (int16_t)(bx1 - bx);
+    uint16_t wbg = wire_of(bg);
+    uint16_t wcol = wire_of(col);
+    for (int16_t by = (int16_t)(y & ~7); by < y + TEXT_CELL_H;
+         by = (int16_t)(by + BAND_ROWS)) {
+        if (by < 0 || by + BAND_ROWS > SCREEN_H) {
+            continue;
+        }
+        for (int16_t i = 0; i < (int16_t)(bw * BAND_ROWS); i++) {
+            s_band[i] = wbg;
+        }
+        if (font_ui_compose(pen, y, s, wcol, s_band, bx, by, bw, BAND_ROWS) == 0) {
+            continue;
+        }
+        if (!s_port->draw(s_port->ctx, bx, by, (int16_t)(bx + bw),
+                          (int16_t)(by + BAND_ROWS), s_band)) {
+            s_draw_err++;
+            ESP_LOGE(TAG, "text band (%d,%d %dx%d) draw failed (%lu total)",
+                     (int)bx, (int)by, (int)bw, (int)BAND_ROWS,
+                     (unsigned long)s_draw_err);
+            continue;
+        }
+        if (!s_port->flush_wait(s_port->ctx, 100)) {
+            s_draw_err++;
+        }
     }
 }
 
-/* ------------------------------ scene paints ------------------------------ */
+/* ------------------------------ scene paints ----------------------------- */
 
 void render_init(void)
 {
@@ -253,137 +209,346 @@ void render_init(void)
         return;
     }
     s_draw_err = 0;
-    fill_rect(0, 0, FW_SCREEN_W, FW_SCREEN_H, COL_BG);
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
 }
 
 /* Five-band self-test page (visual loop L1/L2): pure RGB565 primaries in
- * 64-row bands. The boot dump of this page auto-judges byte swap in the
- * decoder (red band must read 0x00F8 on the wire); panel-side faults
- * (INVERT_COLOR, MADCTL/BGR, backlight) are invisible pre-SPI and stay
- * with the L2 photo check. Compiled for all builds (tiny; unreferenced
- * code is gc-sectioned out of release images). */
+ * 64-row bands. Panel-side faults (INVERT_COLOR, MADCTL/BGR, backlight)
+ * are invisible pre-SPI and stay with the L2 photo check. */
 void render_colorpage(void)
 {
-    fill_rect(0,   0, FW_SCREEN_W, 64, 0xF800u);   /* red   */
-    fill_rect(0,  64, FW_SCREEN_W, 64, 0x07E0u);   /* green */
-    fill_rect(0, 128, FW_SCREEN_W, 64, 0x001Fu);   /* blue  */
-    fill_rect(0, 192, FW_SCREEN_W, 64, 0xFFFFu);   /* white */
-    fill_rect(0, 256, FW_SCREEN_W, 64, 0x0000u);   /* black */
+    fill_rect(0,   0, SCREEN_W, 64, 0xF800u);   /* red   */
+    fill_rect(0,  64, SCREEN_W, 64, 0x07E0u);   /* green */
+    fill_rect(0, 128, SCREEN_W, 64, 0x001Fu);   /* blue  */
+    fill_rect(0, 192, SCREEN_W, 64, 0xFFFFu);   /* white */
+    fill_rect(0, 256, SCREEN_W, 64, 0x0000u);   /* black */
 }
 
-void render_face(const face_ctx_t *f)
-{
-    fill_rect(0, 0, FW_SCREEN_W, FW_SCREEN_H, COL_BG);
-    fill_rr(40, 80, 160, 160, 48, COL_CREAM);
+/* --------------------------- shape primitives ---------------------------- */
 
-    face_frame_t fr = face_frame(f);
-    if (fr.eyes_open) {
-        fill_rr(82, 132, 16, 26, 7, COL_DARK);
-        fill_rr(142, 132, 16, 26, 7, COL_DARK);
-    } else {
-        fill_rect(78, 142, 24, 5, COL_DARK);
-        fill_rect(138, 142, 24, 5, COL_DARK);
+/* pixel (x,y) centre inside the ellipse inscribed in the pixel box
+ * [x0, x0+w) x [y0, y0+h): exact integer test, no floats. */
+static int inside_ellipse(int16_t x, int16_t y, int16_t x0, int16_t y0,
+                          int16_t w, int16_t h)
+{
+    if (w <= 0 || h <= 0) {
+        return 0;
     }
-    if (fr.mouth == 2) {            /* big smile + blush (HAPPY) */
-        fill_rect(92, 192, 10, 4, COL_DARK);
-        fill_rect(102, 198, 36, 4, COL_DARK);
-        fill_rect(138, 192, 10, 4, COL_DARK);
-        fill_rr(52, 168, 18, 10, 5, COL_BLUSH);
-        fill_rr(170, 168, 18, 10, 5, COL_BLUSH);
-    } else if (fr.mouth == 1) {     /* small smile (NORMAL) */
-        fill_rect(102, 194, 10, 4, COL_DARK);
-        fill_rect(112, 198, 16, 4, COL_DARK);
-        fill_rect(128, 194, 10, 4, COL_DARK);
-    } else {
-        fill_rect(108, 198, 24, 4, COL_DARK);
-    }
+    int32_t X = 2 * (int32_t)(x - x0) + 1 - w;
+    int32_t Y = 2 * (int32_t)(y - y0) + 1 - h;
+    int64_t lhs = (int64_t)X * X * h * h + (int64_t)Y * Y * w * w;
+    int64_t rhs = (int64_t)w * h * w * h;
+    return lhs <= rhs;
 }
 
-static uint16_t card_color(card_id_t id)
+/* filled ellipse: one fill per vertical run of equal row spans */
+static void fill_ellipse(int16_t x0, int16_t y0, int16_t w, int16_t h,
+                         uint16_t col)
 {
-    switch (id) {
-    case CARD_PREP:     return COL_PREP;
-    case CARD_POSTCARD: return COL_POST;
-    default:            return COL_STAT;
+    if (w <= 0 || h <= 0) {
+        return;
     }
-}
-
-/* UTF-8 literals below are all inside the UI charset subset
- * (tools/charset_ui.txt + ASCII); out-of-subset card payloads degrade to a
- * tofu box via font_ui_text(). */
-static const char *card_name(card_id_t id)
-{
-    switch (id) {
-    case CARD_PREP:     return "\xE6\xBA\x96\xE5\x82\x99\xE5\x8D\xA1";              /* 準備卡 */
-    case CARD_POSTCARD: return "\xE6\x98\x8E\xE4\xBF\xA1\xE7\x89\x87\xE5\x8D\xA1";  /* 明信片卡 */
-    default:            return "\xE7\x8B\x80\xE6\x85\x8B\xE5\x8D\xA1";              /* 狀態卡 */
-    }
-}
-
-static void paint_card(int16_t x, card_id_t id, const shell_content_t *c)
-{
-    uint16_t col = card_color(id);
-    fill_rr(x, CS_CARD_Y0, CS_CARD_W, CS_CARD_H, 12, col);
-    fill_rr(x + 6, CS_CARD_Y0 + 6, CS_CARD_W - 12, CS_CARD_H - 12, 10, COL_CARD_BG);
-    vname(x + 12, CS_CARD_Y0 + 16, card_name(id), col);
-
-    int16_t tx = (int16_t)(x + 44);
-    int16_t tw = (int16_t)(CS_CARD_W - 56);        /* content column */
-    int16_t ty = CS_CARD_Y0 + 20;
-    char buf[24];
-
-    if (id == CARD_PREP) {
-        font_ui_text(tx, ty,       "\xE9\x9A\x8A\xE4\xBC\x8D", COL_WHITE, FONT_UI_NO_BG); /* 隊伍 */
-        font_ui_text(tx, ty + 34,  "\xE6\x89\x93\xE6\xB3\x95", COL_WHITE, FONT_UI_NO_BG); /* 打法 */
-        font_ui_text(tx, ty + 68,  "\xE5\xA0\xB4\xE6\xAC\xA1", COL_WHITE, FONT_UI_NO_BG); /* 場次 */
-        font_ui_text(tx, ty + 102, "\xE8\xB3\xBD\xE5\x88\xB6", COL_WHITE, FONT_UI_NO_BG); /* 賽制 */
-        font_ui_text(tx, ty + 150, "\xE5\x87\xBA\xE7\x99\xBC", COL_GRAY, FONT_UI_NO_BG);  /* 出發 */
-    } else if (id == CARD_POSTCARD) {
-        if (c->has_postcard) {
-            icon_draw(tx, ty, c->post.icon, COL_POST);
-            font_ui_text(tx, ty + 28, c->post.title, COL_WHITE, FONT_UI_NO_BG);
-            font_ui_text(tx, ty + 60, c->post.line, COL_GRAY, FONT_UI_NO_BG);
-            if (c->post.progress != 255u) {
-                progress_bar(tx, ty + 100, tw, c->post.progress, COL_ACCENT);
+    int16_t run_y = 0, run_x = 0, run_w = 0;
+    for (int16_t row = 0; row <= h; row++) {
+        int16_t sx = -1, sw = 0;
+        if (row < h) {
+            for (int16_t cx = 0; cx < w; cx++) {
+                if (inside_ellipse((int16_t)(x0 + cx), (int16_t)(y0 + row),
+                                   x0, y0, w, h)) {
+                    if (sx < 0) {
+                        sx = cx;
+                    }
+                    sw = (int16_t)(cx - sx + 1);
+                }
             }
-        } else if (c->syncing) {
-            font_ui_text(tx, ty,      "\xE5\x90\x8C\xE6\xAD\xA5\xE4\xB8\xAD", COL_WHITE, FONT_UI_NO_BG); /* 同步中 */
-            font_ui_text(tx, ty + 34, "\xE8\xAB\x8B\xE7\xA8\x8D\xE5\x80\x99", COL_GRAY, FONT_UI_NO_BG);  /* 請稍候 */
-        } else {
-            font_ui_text(tx, ty,      "\xE7\x84\xA1\xE8\xB3\x87\xE6\x96\x99", COL_GRAY, FONT_UI_NO_BG);   /* 無資料 */
         }
-    } else { /* CARD_STATUS */
-        snprintf(buf, sizeof(buf), "\xE9\x9B\xBB\xE9\x87\x8F %3u%%", (unsigned)c->battery); /* 電量 */
-        font_ui_text(tx, ty, buf, COL_WHITE, FONT_UI_NO_BG);
-        font_ui_text(tx, ty + 34,
-                     c->ble_connected ? "\xE8\x97\x8D\xE7\x89\x99 \xE9\x80\xA3\xE7\xB7\x9A"    /* 藍牙 連線 */
-                                      : "\xE8\x97\x8D\xE7\x89\x99 \xE6\x96\xB7\xE7\xB7\x9A",  /* 藍牙 斷線 */
-                     COL_WHITE, FONT_UI_NO_BG);
-        snprintf(buf, sizeof(buf), "seq %lu", (unsigned long)c->seq);
-        font_ui_text(tx, ty + 68, buf, COL_GRAY, FONT_UI_NO_BG);
-        font_ui_text(tx, ty + 102,
-                     c->out ? "\xE5\xA4\x96\xE5\x87\xBA\xE4\xB8\xAD"        /* 外出中 */
-                            : "\xE4\xBC\x91\xE6\x81\xAF\xE4\xB8\xAD",      /* 休息中 */
-                     COL_GRAY, FONT_UI_NO_BG);
+        if (row < h && sw == run_w && sx == run_x && run_w > 0) {
+            continue;                       /* same span: extend the run */
+        }
+        if (run_w > 0) {
+            fill_rect((int16_t)(x0 + run_x), (int16_t)(y0 + run_y), run_w,
+                      (int16_t)(row - run_y), col);
+        }
+        run_y = row;
+        run_x = sx;
+        run_w = sw;
     }
 }
 
-void render_shell(const card_shell_t *cs, const shell_content_t *c)
+/* Stroke of an ellipse arc symmetric around the downward axis (90 deg):
+ * angles [90-a, 90+a]; cos_a/sin_a are cos/sin of `a` scaled by 1e5, so the
+ * cone test |dx|*cos_a <= dy*sin_a stays integer. Stroke width w goes
+ * inward from the outer ellipse. */
+static int in_arc(int16_t x, int16_t y, int16_t x0, int16_t y0, int16_t w,
+                  int16_t h, int16_t width, int32_t cos_a, int32_t sin_a)
 {
-    fill_rect(0, 0, FW_SCREEN_W, FW_SCREEN_H, COL_BG);
-    cs_rect_t cur, next;
-    cs_layout(cs, &cur, &next);
+    if (!inside_ellipse(x, y, x0, y0, w, h)) {
+        return 0;
+    }
+    if (inside_ellipse(x, y, (int16_t)(x0 + width), (int16_t)(y0 + width),
+                       (int16_t)(w - 2 * width), (int16_t)(h - 2 * width))) {
+        return 0;
+    }
+    int32_t px = 2 * (int32_t)(x - x0) + 1 - w;
+    int32_t py = 2 * (int32_t)(y - y0) + 1 - h;
+    if (py < 0) {
+        return 0;
+    }
+    int32_t ax = (px < 0) ? -px : px;
+    return (int64_t)ax * cos_a <= (int64_t)py * sin_a;
+}
 
-    if (cs_switching(cs)) {
-        /* old card sits still-ish underneath, incoming slides over it */
-        paint_card(cur.x, (card_id_t)cs->cur, c);
-        paint_card(next.x, (card_id_t)cs->pending, c);
-    } else {
-        paint_card(cur.x, cs_current(cs), c);
-        if (!cs->entered) {
-            /* idle peek: the right-switch target's edge at the right side */
-            card_id_t peek = (card_id_t)((cs->cur + 1) % CARD_COUNT);
-            fill_rr(next.x, next.y, CS_EDGE_PX, next.h, 12, card_color(peek));
+static void fill_arc_sym(int16_t x0, int16_t y0, int16_t w, int16_t h,
+                         int16_t width, int32_t cos_a, int32_t sin_a,
+                         uint16_t col)
+{
+    for (int16_t row = 0; row < h; row++) {
+        int16_t sx = -1, last = -1;
+        for (int16_t cx = 0; cx < w; cx++) {
+            if (in_arc((int16_t)(x0 + cx), (int16_t)(y0 + row), x0, y0, w, h,
+                       width, cos_a, sin_a)) {
+                if (sx < 0) {
+                    sx = cx;
+                }
+                last = cx;
+            } else if (sx >= 0) {
+                fill_rect((int16_t)(x0 + sx), (int16_t)(y0 + row),
+                          (int16_t)(last - sx + 1), 1, col);
+                sx = -1;
+            }
+        }
+        if (sx >= 0) {
+            fill_rect((int16_t)(x0 + sx), (int16_t)(y0 + row),
+                      (int16_t)(last - sx + 1), 1, col);
         }
     }
+}
+
+/* horizontal inset of a rounded-rect row (same span rule as fill_rr) */
+static int16_t rr_inset(int16_t row, int16_t h, int16_t r)
+{
+    if (r <= 0 || row < 0 || row >= h) {
+        return 0;
+    }
+    int16_t rr = (r > 48) ? 48 : r;
+    if (rr > h / 2) {
+        rr = (int16_t)(h / 2);
+    }
+    int16_t j;
+    if (row < rr) {
+        j = row;
+    } else if (row >= h - rr) {
+        j = (int16_t)(h - 1 - row);
+    } else {
+        return 0;
+    }
+    uint32_t dy = (uint32_t)(rr - j) - 1u;
+    uint32_t v = (uint32_t)rr * (uint32_t)rr - dy * dy;
+    int16_t dx = (v == 0u) ? rr : (int16_t)((uint32_t)rr - (uint32_t)isqrt32(v));
+    if (dx > rr) dx = rr;
+    if (dx < 0) dx = 0;
+    return dx;
+}
+
+/* rounded-rect outline: outer rounded rect minus the inner one inset by
+ * `width` (inner radius r-width), drawn as per-row left/right spans. */
+static void rr_outline(int16_t x, int16_t y, int16_t w, int16_t h,
+                       int16_t r, int16_t width, uint16_t col)
+{
+    if (width <= 0 || w <= 2 * width || h <= 2 * width) {
+        fill_rr(x, y, w, h, r, col);
+        return;
+    }
+    int16_t ih = (int16_t)(h - 2 * width);
+    int16_t ir = (int16_t)(r - width);
+    if (ir < 0) ir = 0;
+    for (int16_t row = 0; row < h; row++) {
+        int16_t o = rr_inset(row, h, r);
+        int16_t ax0 = (int16_t)(x + o), ax1 = (int16_t)(x + w - o);
+        int16_t row_in = (int16_t)(row - width);
+        if (row_in < 0 || row_in >= ih) {
+            fill_rect(ax0, (int16_t)(y + row), (int16_t)(ax1 - ax0), 1, col);
+            continue;
+        }
+        int16_t i = rr_inset(row_in, ih, ir);
+        int16_t bx0 = (int16_t)(x + width + i), bx1 = (int16_t)(x + w - width - i);
+        if (bx0 > ax0) {
+            fill_rect(ax0, (int16_t)(y + row), (int16_t)(bx0 - ax0), 1, col);
+        }
+        if (bx1 < ax1) {
+            fill_rect(bx1, (int16_t)(y + row), (int16_t)(ax1 - bx1), 1, col);
+        }
+    }
+}
+
+/* -------------------------- original icons ------------------------------- */
+
+/* Face glyph (two eyes + smile) for the 40x40 Home tile; integer geometry
+ * of the design reference draw_icon_face(size=26, s=0.65). */
+static void icon_face(int16_t cx, int16_t cy, uint16_t col)
+{
+    fill_rr((int16_t)(cx - 6), (int16_t)(cy - 4), 4, 7, 1, col);
+    fill_rr((int16_t)(cx + 4), (int16_t)(cy - 4), 4, 7, 1, col);
+    fill_arc_sym((int16_t)(cx - 5), (int16_t)(cy - 2), 11, 9, 2,
+                 34202, 93969, col);            /* 20..160 deg */
+}
+
+/* Generic handheld console glyph (not a Pokeball). size 24 = Home tile
+ * (design ref s=0.6), size 44 = PokeMCP page tile (s=1.1). */
+static void icon_handheld(int16_t cx, int16_t cy, int size, uint16_t col)
+{
+    if (size == 24) {
+        int16_t x0 = (int16_t)(cx - 8), y0 = (int16_t)(cy - 5);
+        rr_outline(x0, y0, 16, 11, 2, 2, col);
+        fill_rect((int16_t)(cx - 3), (int16_t)(y0 + 2), 7, 4, col);
+        fill_ellipse((int16_t)(x0 + 2), (int16_t)(y0 + 7), 3, 3, col);
+        fill_ellipse((int16_t)(x0 + 11), (int16_t)(y0 + 7), 3, 3, col);
+    } else {
+        int16_t x0 = (int16_t)(cx - 14), y0 = (int16_t)(cy - 10);
+        rr_outline(x0, y0, 29, 20, 4, 2, col);
+        fill_rect((int16_t)(cx - 6), (int16_t)(y0 + 4), 13, 8, col);
+        fill_ellipse((int16_t)(x0 + 4), (int16_t)(y0 + 12), 5, 5, col);
+        fill_ellipse((int16_t)(x0 + 20), (int16_t)(y0 + 12), 5, 5, col);
+    }
+}
+
+/* ----------------------------- layout (AC-06/08) ------------------------- */
+
+int16_t v1_anim_d(int e_ms)
+{
+    if (e_ms <= 0) {
+        return 0;
+    }
+    if (e_ms >= V1_ANIM_T_MS) {
+        return 128;
+    }
+    /* round_half_up(128 * e / 180) */
+    return (int16_t)((128 * e_ms + 90) / 180);
+}
+
+void v1_home_layout(int from, int to, int e_ms, v1_home_layout_t *out)
+{
+    int d = v1_anim_d(e_ms);
+    int h_face;
+    if (from == to) {
+        h_face = (to == V1_CARD_FACE) ? V1_H_EXP : V1_H_COL;
+    } else if (to == V1_CARD_POKEMCP) {          /* forward: Face collapses   */
+        h_face = V1_H_EXP - d;
+    } else {                                     /* reverse: Face expands     */
+        h_face = V1_H_COL + d;
+    }
+    int h_poke = V1_STACK_H - h_face;
+    int other = (to == V1_CARD_FACE) ? V1_CARD_POKEMCP : V1_CARD_FACE;
+
+    out->target = (int8_t)to;
+    out->card[V1_CARD_FACE] = (v1_rect_t){ V1_CARD_X, V1_STACK_Y, V1_CARD_W,
+                                           (int16_t)h_face };
+    out->card[V1_CARD_POKEMCP] = (v1_rect_t){ V1_CARD_X,
+                                              (int16_t)(V1_STACK_Y + h_face + V1_CARD_GAP),
+                                              V1_CARD_W, (int16_t)h_poke };
+    const v1_rect_t *t = &out->card[to];
+    const v1_rect_t *o = &out->card[other];
+    out->pill = (v1_rect_t){ V1_RAIL_X,
+                             (int16_t)(t->y + t->h / 2 - V1_PILL_H / 2),
+                             V1_RAIL_W, V1_PILL_H };
+    out->dot = (v1_rect_t){ V1_RAIL_X,
+                            (int16_t)(o->y + o->h / 2 - V1_DOT / 2),
+                            V1_RAIL_W, V1_DOT };
+}
+
+/* ------------------------------ scene parts ------------------------------ */
+
+
+static void draw_status_bar(uint8_t pct)
+{
+    if (pct > 100u) {
+        pct = 100u;
+    }
+    text_draw(16, V1_STATUS_Y, "MOCHI", V1_COL_INK, ANCHOR_LT, V1_COL_BG);
+    char buf[8];
+    snprintf(buf, sizeof(buf), "%u%%", (unsigned)pct);
+    text_draw(190, V1_STATUS_Y, buf, V1_COL_INK, ANCHOR_RT, V1_COL_BG);
+    /* battery icon 26x12 r=3 outline (198,15), nub 3x6, charge fill */
+    rr_outline(198, 15, 26, 12, 3, 2, V1_COL_INK);
+    fill_rect(224, 18, 3, 6, V1_COL_INK);
+    int iw = (int)((20 * (int)pct + 50) / 100);
+    if (iw < 1) {
+        iw = 1;
+    }
+    fill_rect(201, 18, (int16_t)iw, 5, V1_COL_INK);
+}
+
+static void draw_footer(const char *s)
+{
+    text_draw(SCREEN_W / 2, V1_FOOTER_Y, s, V1_COL_SAGE, ANCHOR_MT, V1_COL_BG);
+}
+
+static void draw_card(const v1_rect_t *r, int id)
+{
+    uint16_t fill = (id == V1_CARD_FACE) ? V1_COL_FACE : V1_COL_POKE;
+    uint16_t tcol = (id == V1_CARD_FACE) ? V1_COL_TILE : V1_COL_INK;
+    const char *title = (id == V1_CARD_FACE) ? "Face" : "PokeMCP";
+    const char *sub = (id == V1_CARD_FACE) ? "夥伴" : "冒險";
+
+    fill_rr(r->x, r->y, r->w, r->h, V1_CARD_R, fill);
+    int16_t tx = (int16_t)(V1_CARD_X + V1_TILE_DX);
+    int16_t ty = (int16_t)(r->y + V1_TILE_DY);
+    fill_rr(tx, ty, V1_TILE, V1_TILE, 10, V1_COL_TILE);
+    int16_t cx = (int16_t)(tx + V1_TILE / 2), cy = (int16_t)(ty + V1_TILE / 2);
+    if (id == V1_CARD_FACE) {
+        icon_face(cx, cy, V1_COL_INK);
+    } else {
+        icon_handheld(cx, cy, 24, V1_COL_INK);
+    }
+    int16_t right = (int16_t)(V1_CARD_X + V1_CARD_W - V1_TEXT_RIGHT_PAD);
+    text_draw(right, (int16_t)(r->y + V1_TITLE_DY), title, tcol, ANCHOR_RT, fill);
+    if (r->h >= V1_SUB_DY + TEXT_CELL_H) {
+        text_draw(right, (int16_t)(r->y + V1_SUB_DY), sub, tcol, ANCHOR_RT, fill);
+    }
+    if (r->h >= V1_HINT_DY + TEXT_CELL_H) {
+        text_draw(right, (int16_t)(r->y + V1_HINT_DY), "OK 開始", tcol, ANCHOR_RT, fill);
+    }
+}
+
+void render_home(int from, int to, int e_ms, uint8_t battery_pct)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
+    draw_status_bar(battery_pct);
+    v1_home_layout_t L;
+    v1_home_layout(from, to, e_ms, &L);
+    draw_card(&L.card[V1_CARD_FACE], V1_CARD_FACE);
+    draw_card(&L.card[V1_CARD_POKEMCP], V1_CARD_POKEMCP);
+    fill_rr(L.pill.x, L.pill.y, L.pill.w, L.pill.h, 4, V1_COL_ACCENT);
+    fill_rr(L.dot.x, L.dot.y, L.dot.w, L.dot.h, 4, V1_COL_SAGE);
+    draw_footer("UP/DOWN 切換  OK 確認");
+}
+
+void render_face_card(void)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
+    fill_ellipse(73, 119, 26, 42, V1_COL_INK);
+    fill_ellipse(141, 119, 26, 42, V1_COL_INK);
+    fill_arc_sym(98, 166, 45, 45, 5, 42262, 90631, V1_COL_INK);  /* 25..155 deg */
+    fill_ellipse(218, 14, 8, 8, V1_COL_ACCENT);                  /* status_dot  */
+    draw_footer("長按 OK 返回");
+}
+
+void render_pokemcp_card(void)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
+    fill_rr(40, 64, 160, 168, 24, V1_COL_POKE);
+    fill_rr(84, 84, 72, 72, 18, V1_COL_TILE);
+    icon_handheld(120, 120, 44, V1_COL_INK);
+    text_draw(SCREEN_W / 2, 170, "PokeMCP", V1_COL_INK, ANCHOR_MT, V1_COL_POKE);
+    text_draw(SCREEN_W / 2, 198, "準備中", V1_COL_INK, ANCHOR_MT, V1_COL_POKE);
+    draw_footer("長按 OK 返回");
 }

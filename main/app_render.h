@@ -1,45 +1,76 @@
-// app_render.h - scene painter API for the Mochi card shell + face.
+// app_render.h - CARDHOME-V1 renderer (SPEC v0.5): palette, geometry,
+// layout and scene API. Every number mirrors SPEC §5 / §7.3 so the host
+// tests reference the same constants the renderer draws with.
 #ifndef APP_RENDER_H
 #define APP_RENDER_H
 
-#include "card_format.h"
-#include "card_shell.h"
-#include "face_anim.h"
 #include <stdint.h>
 #include <stdbool.h>
 
-/* what the status/postcard cards need from the app state */
+/* ---- palette BONE-GRAPHITE (SPEC v0.5 §5; logical RGB565) ------------- */
+#define V1_COL_BG     0x0000u   /* #000000 screen background                 */
+#define V1_COL_INK    0xF77Cu   /* #F2EDE1 bone white: text on black, icons  */
+#define V1_COL_FACE   0xEF19u   /* #E8E1CF Face card fill                    */
+#define V1_COL_POKE   0x5AEAu   /* #5E5E57 PokeMCP card / page panel         */
+#define V1_COL_ACCENT 0xE1E6u   /* #E03C31 rail pill (current), Face dot     */
+#define V1_COL_SAGE   0x8C50u   /* #8E8B80 rail dot, footer hints            */
+#define V1_COL_TILE   0x18C3u   /* #1A1A18 icon tile; text on the Face card  */
+
+/* ---- geometry C (SPEC v0.5 §7.3) --------------------------------------- */
+#define V1_CARD_X          28
+#define V1_CARD_W          184
+#define V1_CARD_R          12
+#define V1_STACK_Y         64
+#define V1_STACK_H         208
+#define V1_CARD_GAP        0
+#define V1_H_EXP           168
+#define V1_H_COL           40
+#define V1_TILE            40
+#define V1_TILE_DX         12
+#define V1_TILE_DY         0
+#define V1_TEXT_RIGHT_PAD  14
+#define V1_TITLE_DY        12
+#define V1_SUB_DY          72
+#define V1_HINT_DY         106
+#define V1_RAIL_X          222
+#define V1_RAIL_W          8
+#define V1_PILL_H          44
+#define V1_DOT             8
+#define V1_FOOTER_Y        291
+#define V1_STATUS_Y        14
+#define V1_ANIM_T_MS       180
+
+#define V1_CARD_FACE       0
+#define V1_CARD_POKEMCP    1
+
+typedef struct { int16_t x, y, w, h; } v1_rect_t;
+
 typedef struct {
-    bool     has_postcard;   /* a validated card is stored in NVS      */
-    card_t   post;           /* stored postcard (valid if has_post)   */
-    uint8_t  battery;        /* 0..100 (bsp_battery_pct)              */
-    bool     ble_connected;   /* central currently connected           */
-    uint32_t seq;            /* stored postcard seq                    */
-    bool     syncing;        /* inside the BLE advertising window     */
-    bool     out;            /* device currently in A (away)           */
-} shell_content_t;
+    v1_rect_t card[2];   /* [V1_CARD_FACE], [V1_CARD_POKEMCP]              */
+    v1_rect_t pill;      /* rail pill on the current (target) card centre  */
+    v1_rect_t dot;       /* rail dot on the other card centre              */
+    int8_t    target;    /* card the pill points at (0 Face, 1 PokeMCP)    */
+} v1_home_layout_t;
+
+/* SPEC AC-08(a): d = round_half_up(128 * e / 180), clamped to 0..180 */
+int16_t v1_anim_d(int e_ms);
+
+/* SPEC §7.3 home_layout(from, to, e): card heights + rail at elapsed e.
+ * from == to (or e >= V1_ANIM_T_MS) is the settled `to` frame. */
+void v1_home_layout(int from, int to, int e_ms, v1_home_layout_t *out);
 
 void render_init(void);
-void render_face(const face_ctx_t *f);
-void render_shell(const card_shell_t *cs, const shell_content_t *c);
+/* Full-frame Home paint at elapsed `e_ms` of the from->to transition;
+ * render_home(sel, sel, V1_ANIM_T_MS, pct) is the static Home_<sel> frame. */
+void render_home(int from, int to, int e_ms, uint8_t battery_pct);
+void render_face_card(void);      /* AC-11 idle first frame              */
+void render_pokemcp_card(void);   /* AC-12 placeholder page              */
+void render_colorpage(void);      /* 5-band RGB565 self-test page        */
 
-/* ---- host-test hooks (DEF-20261222-LCD-01 TC-RENDER-001..006) ----------
- * The renderer draws exclusively through a render_port_t surface. Device
- * builds wire the esp_lcd port inside render_init(); a host test calls
- * render_attach_port() with its mock FIRST so the device port is never
- * touched. Drawing logic itself is unchanged. */
+/* ---- host-test hooks --------------------------------------------------- */
 struct render_port;
 void render_attach_port(const struct render_port *port);
-
-/* counts draw_bitmap failures + flush_wait timeouts: never silently
- * swallowed (root cause 6 of DEF-20261222-LCD-01) */
 uint32_t render_draw_error_count(void);
-
-/* exact integer sqrt used by fill_rr corners (TC-RENDER-005) */
 int16_t render_isqrt32(uint32_t v);
-
-/* five-band RGB565 self-test page (visual loop: swap judged from the dump,
- * panel polarity faults stay with the photo check) */
-void render_colorpage(void);
 
 #endif
