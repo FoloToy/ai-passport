@@ -6,7 +6,7 @@
 
 这些结论来自 **《千恋＊万花》阅读器**的移植过程（2026-09-27）。AI Passport 的三个按键并不是三个 GPIO：它们共用一个 ADC 引脚，靠电压窗口区分，因此“按住某个键”有可能被读成“另一个键”。这个缺陷出在电气层而不是某个应用里，所以任何跑在这块板子上的应用都用得上。
 
-> **验证状态。** 在一台 AI Passport 上实测（ESP32-C3 v1.1，8 MB Flash，无 PSRAM），并用按键黑匣子记录了每个事件被识别时的 ADC 毫伏值。陷阱、键位锁与修复后的行为都跑过；键位锁与黑匣子都是 fork 侧新增（见下文），上游 `main` 里没有。其它板子的窗口数值、长期磨损、低电量下的表现**未覆盖**。
+> **验证状态。** 在一台 AI Passport 上实测（ESP32-C3 v1.1，8 MB Flash，无 PSRAM），并用按键黑匣子记录了每个事件被识别时的 ADC 毫伏值。陷阱、键位锁与修复后的行为都跑过；这些都是在本文所述的 fork 版本上跑的。上游 `main` 后来已加入等效的键位锁（见下文），黑匣子仍是 fork 侧新增。其它板子的窗口数值、长期磨损、低电量下的表现**未覆盖**。
 
 ## 三个键到底是什么
 
@@ -34,7 +34,9 @@
 
 ## 键位锁
 
-键位锁是 fork 在上游"逐窗口作答"之外新增的一层，**不在上游 `main` 里**：实现位于 fork 提交
+**上游现状。** 上游 `main` 的 BSP 现已带有键位锁，三条规则与时间都相同（[#128](https://github.com/FoloToy/ai-passport/pull/128)）：见 [`bsp_pins.h`](../../../components/bsp/include/bsp_pins.h) 里的 `BSP_BTN_CONFIRM_MS` 与 `BSP_BTN_HOLD_MS`。基于当前 `main` 的应用不需要再移植 fork 的版本；`bsp_button_glitch_count()` 会给出这个锁已吸收的断触次数。
+
+本文的实测数据来自最初的 fork 实现，它在当时上游"逐窗口作答"之外加了这一层。实现位于 fork 提交
 [`e0c260d`](https://github.com/Shinku-Chen/ai-passport/blob/e0c260d1782c52f6edf513ce7fd0b3cae3564cf6/components/bsp/src/bsp_button.c)
 （`feature/senren-banka` 分支，`feature/dracu-riot` 也带着它），文件是
 `components/bsp/src/bsp_button.c`：

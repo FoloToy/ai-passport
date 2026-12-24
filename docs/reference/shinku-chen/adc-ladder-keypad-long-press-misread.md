@@ -13,9 +13,10 @@ in the electrical layer rather than in one application.
 > **Verification status.** Measured on one AI Passport board (ESP32-C3 revision
 > v1.1, 8 MB flash, no PSRAM) with a key-event black box recording the ADC
 > millivolts each event was detected at. The trap, the lock and the fixed
-> behaviour were exercised; the lock and the black box are fork-side additions
-> (see below) and are **not** present in upstream `main`. The window values of
-> other boards, wear over time and behaviour at low battery are **not** covered.
+> behaviour were exercised on the fork build described here. Upstream `main` has
+> since gained an equivalent lock (see below); the black box is still a fork-side
+> addition. The window values of other boards, wear over time and behaviour at
+> low battery are **not** covered.
 
 ## What the three keys actually are
 
@@ -57,9 +58,16 @@ would hit any application where a long press has a side effect.
 
 ## The lock
 
-The fork adds a key-identity lock on top of the upstream window-by-window
-polling. It is **not** part of upstream `main`: the implementation lives in the
-fork commit
+**Upstream status.** The BSP in upstream `main` now carries a key lock with the
+same three rules and timings ([#128](https://github.com/FoloToy/ai-passport/pull/128)):
+see `BSP_BTN_CONFIRM_MS` and `BSP_BTN_HOLD_MS` in
+[`bsp_pins.h`](../../../components/bsp/include/bsp_pins.h). An application on
+current `main` does not need to port the fork's version, and
+`bsp_button_glitch_count()` reports how many contact breaks the lock absorbed.
+
+The measurements in this entry were taken with the original fork implementation,
+which added the lock on top of the window-by-window polling upstream had at the
+time. It lives in the fork commit
 [`e0c260d`](https://github.com/Shinku-Chen/ai-passport/blob/e0c260d1782c52f6edf513ce7fd0b3cae3564cf6/components/bsp/src/bsp_button.c)
 (`feature/senren-banka`, also carried by `feature/dracu-riot`), in
 `components/bsp/src/bsp_button.c`:
