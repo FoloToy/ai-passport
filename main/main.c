@@ -310,6 +310,9 @@ static void app_task(void *arg)
 {
     (void)arg;
     uint32_t t0 = now_ms();
+    /* idle counts from the task start: boot render / debug dump time is
+     * not idle time (AC-17) */
+    s_ctx.last_tick_ms = t0;
     uint32_t last_battery = t0;
 
     for (;;) {
