@@ -86,6 +86,12 @@ typedef enum {
 typedef struct {
     ch_render_kind_t kind;
     int from, to, e;
+    /* AC-19 measurement gate (SPEC v0.6.3 §7.4 Q2): true only for the HOME
+     * frames that may emit `perf:` lines -- boot first frame, the three
+     * animation frames (e=45/90/135) and the commit terminal frame.
+     * `ui: wake`, `ui: back` and battery redraws render with measure=false
+     * (no perf line). */
+    bool measure;
 } ch_render_t;
 
 /* ports: log sink + last_card writer (host tests inject fakes) */

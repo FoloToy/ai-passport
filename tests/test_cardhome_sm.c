@@ -606,6 +606,84 @@ static void test_burst(void)
     expect(s_ctx.entered == 0, "burst never opens a card");
 }
 
+static void test_measure_flags(void)
+{
+    /* SPEC v0.6.3 §7.4 Q2 (AC-19): `perf:` lines only for the boot first
+     * frame, the animation frames and the commit terminal frame.  The state
+     * machine flags exactly those frames `measure`; wake / back repaints
+     * and the battery redraw stay unmeasured. */
+    /* 1. boot first frame = measured */
+    make_ctx();
+    boot(CH_RESTORE_MISSING, 0, 0);
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 0 &&
+           s_out.render.to == 0 && s_out.render.e == 180 && s_out.render.measure,
+           "measure: boot first frame flagged");
+
+    /* 2. animation frames + commit terminal frame = measured */
+    s_nlogs = 0;
+    uint32_t now = 50;
+    tick1(now, CH_EV_DOWN);
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 0 &&
+           s_out.render.to == 1 && s_out.render.e == 45 && s_out.render.measure,
+           "measure: anim e=45 flagged");
+    now += 50; tick(now, NULL, 0);
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == 90 &&
+           s_out.render.measure, "measure: anim e=90 flagged");
+    now += 50; tick(now, NULL, 0);
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == 135 &&
+           s_out.render.measure, "measure: anim e=135 flagged");
+    now += 50; tick(now, NULL, 0);
+    expect(s_out.render.kind == CH_RENDER_NONE, "measure: e=150 tick no frame");
+    now += 50; tick(now, NULL, 0);
+    expect(s_ctx.state == CH_ST_HOME_POKEMCP &&
+           s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 1 &&
+           s_out.render.to == 1 && s_out.render.e == 180 && s_out.render.measure,
+           "measure: commit terminal frame flagged");
+
+    /* 3. back (AC-13) = not measured, both card pages */
+    now += 50; tick1(now, CH_EV_OK);          /* open pokemcp */
+    expect(s_out.render.kind == CH_RENDER_POKEMCP_CARD && !s_out.render.measure,
+           "measure: card page not flagged");
+    now += 50; tick1(now, CH_EV_LONG_OK);     /* back to HOME_POKEMCP */
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 1 &&
+           s_out.render.to == 1 && s_out.render.e == 180 && !s_out.render.measure,
+           "measure: back from pokemcp not flagged");
+
+    make_ctx();
+    boot(CH_RESTORE_OK, 0, 0);
+    now = 50;
+    tick1(now, CH_EV_OK);                     /* open face */
+    now += 50;
+    tick1(now, CH_EV_LONG_OK);                /* back to HOME_FACE */
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 0 &&
+           s_out.render.to == 0 && !s_out.render.measure,
+           "measure: back from face not flagged");
+
+    /* 4. wake from OFF = not measured; steady-state ticks request no HOME
+     * frame at all (the battery redraw is a direct main.c render_home, so
+     * it never produces a measured frame) */
+    make_ctx();
+    boot(CH_RESTORE_OK, 0, 0);
+    now = 0;
+    for (int i = 0; i < 3600; i++) { now += 50; tick(now, NULL, 0); }
+    expect(s_ctx.power == CH_PWR_OFF, "measure: idle off reached");
+    now += 50;
+    tick1(now, CH_EV_OK);
+    expect(s_ctx.power == CH_PWR_ON && s_out.render.kind == CH_RENDER_HOME &&
+           s_out.render.from == 0 && s_out.render.to == 0 &&
+           !s_out.render.measure, "measure: wake frame not flagged");
+    int home_requests = 0;
+    for (int i = 0; i < 40; i++) {
+        now += 50;
+        tick(now, NULL, 0);
+        if (s_out.render.kind == CH_RENDER_HOME) {
+            home_requests++;
+        }
+    }
+    expect(home_requests == 0,
+           "measure: steady ticks request no measured HOME frame (battery redraw)");
+}
+
 int main(void)
 {
     test_classify();
@@ -619,6 +697,7 @@ int main(void)
     test_nvs();
     test_power();
     test_burst();
+    test_measure_flags();
     if (s_fails != 0) {
         printf("FAILED %d\n", s_fails);
         return 1;

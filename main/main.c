@@ -164,12 +164,15 @@ static ch_event_t map_key(int port_btn)
     }
 }
 
-/* ------------- AC-19 measurement lines (SPEC §7.4, v0.6.2) -------------- */
+/* ------------- AC-19 measurement lines (SPEC §7.4, v0.6.2/v0.6.3) ------ */
 /* Release variant only (`CONFIG_MOCHI_DEBUG_DUMP=n`); the debug variant's
  * console bytes and MODP capture stream stay unchanged.  `ms` wraps only
  * render_home() (every band is drawn and flush_wait'ed inside it), so no
  * log I/O is inside the measurement.  Intermediate-frame timings are kept
- * in RAM and printed after the `ui: commit` line (SPEC §7.4 line-order). */
+ * in RAM and printed after the `ui: commit` line (SPEC §7.4 line-order).
+ * v0.6.3 Q2: only the frames the state machine marks `measure` (boot first
+ * frame, animation frames, commit terminal frame) are timed and logged --
+ * wake / back / battery redraws call render_home() without `perf:` lines. */
 #if !CONFIG_MOCHI_DEBUG_DUMP
 static struct {
     const char *dir;        /* "fwd" | "rev" */
@@ -206,15 +209,22 @@ static void perf_frame_home(int from, int to, int e, uint32_t ms)
 }
 #endif /* !CONFIG_MOCHI_DEBUG_DUMP */
 
-/* Home frame paint with the battery level; release variant times it. */
-static void render_home_batt(int from, int to, int e)
+/* Home frame paint with the battery level.  Release variant times it, but
+ * only when the state machine flags the frame `measure` (SPEC v0.6.3 §7.4
+ * Q2); any other HOME repaint only renders. */
+static void render_home_batt(int from, int to, int e, bool measure)
 {
 #if !CONFIG_MOCHI_DEBUG_DUMP
+    if (!measure) {
+        render_home(from, to, e, s_battery_pct);
+        return;
+    }
     int64_t t0 = esp_timer_get_time();
     render_home(from, to, e, s_battery_pct);
     int64_t t1 = esp_timer_get_time();
     perf_frame_home(from, to, e, perf_us_to_ms(t1 - t0));
 #else
+    (void)measure;
     render_home(from, to, e, s_battery_pct);
 #endif
 }
@@ -230,7 +240,8 @@ static void apply_out(const ch_out_t *out)
     }
     switch (out->render.kind) {
     case CH_RENDER_HOME:
-        render_home_batt(out->render.from, out->render.to, out->render.e);
+        render_home_batt(out->render.from, out->render.to, out->render.e,
+                         out->render.measure);
         break;
     case CH_RENDER_FACE_CARD:
         render_face_card();
@@ -402,7 +413,10 @@ static void app_task(void *arg)
                 s_battery_pct = b;
                 if (s_ctx.state == CH_ST_HOME_FACE ||
                     s_ctx.state == CH_ST_HOME_POKEMCP) {
-                    render_home_batt(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS);
+                    /* battery redraw: render only, never a measured frame
+                     * (SPEC v0.6.3 §7.4 Q2: no perf line) */
+                    render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS,
+                                s_battery_pct);
                 }
             }
         }
