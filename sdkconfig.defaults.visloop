@@ -1,5 +1,14 @@
-# Visual regression loop debug variant (fix/visual-loop).
-# NEVER flash as a release image: streams boot scenes over the console.
+# CARDHOME-V1 debug variant (SPEC v0.6 §7.5): streams v1_boot_home and the
+# 10 acceptance scenes (manifest scene_order) as MODP v1 frames over the
+# USB Serial/JTAG console. Optional debug gates below are off by default.
+# NEVER flash as a release image: it streams boot scenes over the console.
 CONFIG_MOCHI_DEBUG_DUMP=y
 CONFIG_MOCHI_DUMP_ON_BOOT=y
-CONFIG_MOCHI_DEBUG_COLORPAGE=y
+CONFIG_MOCHI_DEBUG_COLORPAGE=n
+# Debug-only gates (uncomment one at a time for the §10.4 device scripts):
+# CONFIG_MOCHI_KEY_SCRIPT_ENABLE=y
+# CONFIG_MOCHI_KEY_SCRIPT="200:DOWN,800:UP,1600:OK,2600:LONG_OK"
+# CONFIG_MOCHI_FAULT_LAST_CARD_MISSING=y
+# CONFIG_MOCHI_FAULT_LAST_CARD_GARBAGE=y
+# CONFIG_MOCHI_FAULT_LAST_CARD_READ_ERROR=y
+# CONFIG_MOCHI_FAULT_LAST_CARD_WRITE_FAIL_ONCE=y
