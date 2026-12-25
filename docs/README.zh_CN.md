@@ -45,6 +45,8 @@
 
 | 我想要…… | 从这里开始 |
 | --- | --- |
+| 用 Motion 控制赛车 | [打开体感游戏专区](https://ai-passport.folotoy.cn/motion/)，选择「海湾竞速」，倾斜设备转向。请在支持蓝牙的电脑上使用 Chrome 或 Edge。 |
+| 了解像素宠物怎么玩 | [查看 AI 像素宠物](https://ai-passport.folotoy.cn/plays/ai-pixel-pet/) |
 | 使用设备、体验官方玩法 | [快速上手](https://ai-passport.folotoy.cn/guides/getting-started/) · [官方玩法](https://ai-passport.folotoy.cn/plays/) |
 | 让 AI 开发自定义应用 | [Agent 规范](/AGENTS.zh_CN.md) · [AI 开发指南](/docs/development/ai-guide.zh_CN.md) · [必需技能](/skills/README.zh_CN.md) |
 | 准备环境、编译固件 | [环境准备](/docs/development/engineering/environment-setup.zh_CN.md) · [构建与测试](/docs/development/engineering/build-and-test.zh_CN.md) |
