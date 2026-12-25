@@ -8,9 +8,9 @@
  * Contracts implemented here (SPEC §7.1 / §7.2 / §7.4, FLOW §4):
  *   - gesture x state matrix: HOME_FACE / HOME_POKEMCP / HOME_ANIM /
  *     CARD_FACE / CARD_POKEMCP (UP/DOWN wrap, OK open, LONG_OK noop/back)
- *   - animation window (AC-04 / AC-05): select -> 5 intermediate frames
- *     e=33/66/99/132/165 (tick P = 33 ms) -> commit on the first tick with
- *     elapsed >= 180 ms after all five frames were drawn; keys arriving
+ *   - animation window (AC-04 / AC-05): select -> 3 intermediate frames
+ *     e=45/90/135 (tick P = 50 ms) -> commit on the first tick with
+ *     elapsed >= 180 ms after all three frames were drawn; keys arriving
  *     inside the window are queued and drained (key + dropped pair, FIFO)
  *     on the commit tick before the commit line
  *   - HAPPY sub-state on CARD_FACE (900 ms, restart on key, abort on back)
@@ -34,10 +34,10 @@
 #define CH_T_DIM_MS     60000u   /* idle -> DIM (AC-17)                  */
 #define CH_T_OFF_MS     180000u  /* idle -> OFF (AC-17)                  */
 #define CH_T_HAPPY_MS   900u     /* Face page HAPPY burst (AC-11)        */
-#define CH_TICK_MS      33u      /* loop / HOME_ANIM tick P (SPEC §7.3)  */
+#define CH_TICK_MS      50u      /* loop / HOME_ANIM tick P (SPEC §7.3)  */
 #define CH_T_ANIM_MS    180u     /* animation nominal T                  */
-#define CH_ANIM_FRAMES  5u       /* intermediate frames e=33/66/99/132/165 */
-#define CH_ANIM_E_STEP  33       /* contract sample points (AC-04)       */
+#define CH_ANIM_FRAMES  3u       /* intermediate frames e=45/90/135      */
+#define CH_ANIM_E_STEP  45       /* contract sample points (AC-04)       */
 #define CH_ANIM_Q_MAX   16u      /* same depth as the app_button ring    */
 
 typedef enum {
@@ -89,7 +89,7 @@ typedef struct {
     int from, to, e;
     /* AC-19 measurement gate (SPEC v0.6.3 §7.4 Q2, kept in v1.1 §7.4):
      * true only for the HOME frames that may emit `perf:`/`heap:` lines --
-     * boot first frame, the five animation frames (e=33..165) and the
+     * boot first frame, the three animation frames (e=45/90/135) and the
      * commit terminal frame.  `ui: wake`, `ui: back` and battery redraws
      * render with measure=false (no perf line). */
     bool measure;
@@ -121,7 +121,7 @@ typedef struct {
     uint8_t anim_from, anim_to;
     uint32_t anim_elapsed_ms;
     uint32_t anim_start_ms;  /* tick time of `ui: select` (t= origin)   */
-    uint8_t anim_frames;     /* intermediate frames already drawn (0..5)*/
+    uint8_t anim_frames;     /* intermediate frames already drawn (0..3)*/
     ch_event_t anim_q[CH_ANIM_Q_MAX];
     uint8_t anim_q_n;
     /* HAPPY sub-state (CARD_FACE) */
@@ -157,7 +157,7 @@ void ch_boot(ch_ctx_t *c, ch_restore_t reason, uint8_t value, uint32_t now_ms,
 
 /* One tick: events drained from the key ring at tick start (FIFO), now_ms
  * = monotonic milliseconds; the device loop calls it on a deadline-paced
- * 33 ms grid (CH_TICK_MS, SPEC §7.8 ⑤). */
+ * 50 ms grid (CH_TICK_MS, SPEC §7.8 ⑤). */
 void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
              ch_out_t *out);
 

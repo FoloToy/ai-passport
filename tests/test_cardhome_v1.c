@@ -2,17 +2,17 @@
  *
  * Drives the real app_render.c through a canvas render_port (no stubs of
  * drawing logic) and checks:
- *   - AC-01/AC-02 layout numbers (geometry C, 5 animation sample points
- *     e=33/66/99/132/165, both directions)
+ *   - AC-01/AC-02 layout numbers (geometry C, 3 animation sample points
+ *     e=45/90/135, both directions; SPEC v0.6.1)
  *   - AC-01: no `MOCHI` label (bbox (16,14,53,16) is all screen background)
  *   - the render_port contract kept from DEF-20261222-LCD-01: exclusive end
  *     coordinates, contiguous w*rows spans, big-endian wire order, no
  *     buffer reuse before flush_wait, draw errors counted
  *   - AC-17 partial redraw (band-compose blit, SPEC §7.8): pixel-identical
- *     to the full renderer on 12 frames (fwd 5 + rev 5 + both commit
+ *     to the full renderer on 8 frames (fwd 3 + rev 3 + both commit
  *     terminal frames, one with a battery change), every partial draw is a
  *     full 240x8 band, draw count stays inside the feasible domain
- *   - all 14 acceptance scenes render with zero draw errors; the 10
+ *   - all 10 acceptance scenes render with zero draw errors; the 6
  *     animation scenes go through the partial path (same sequence as the
  *     device debug dump, AC-17 ②)
  *   - AC-17 ② / RAK4-M2-01: every acceptance scene is run on a FRESH
@@ -21,7 +21,7 @@
  *     reference frame pixel for pixel (0 px).  An animation scene that is
  *     not self-contained (e.g. only its 26 dirty bands) fails here: the
  *     footer hint and status rows would stay 0x0000.
- * With an output directory argument it also writes the 14 host-golden
+ * With an output directory argument it also writes the 10 host-golden
  * candidate `.raw` files (240x320 big-endian RGB565, <scene_id>.raw) in
  * manifest scene_order plus `v11_boot_home.raw` (sibling), for the freeze
  * bundle (SPEC §7.7 D5/D7).
@@ -50,8 +50,8 @@ static uint32_t s_draws;
 static uint32_t s_draw_px;
 static bool s_in_flight;
 static int s_fails;
-/* AC-17 ①: snapshots of the 5 intermediate frames + the terminal frame */
-static uint16_t s_snap[6][H][W];
+/* AC-17 ①: snapshots of the 3 intermediate frames + the terminal frame */
+static uint16_t s_snap[4][H][W];
 
 static void expect(int ok, const char *what)
 {
@@ -133,11 +133,12 @@ static int rect_eq(const home_rect_t *r, int x, int y, int w, int h)
     return r->x == x && r->y == y && r->w == w && r->h == h;
 }
 
-/* SPEC §5 sample table: e, d, fwd h_face, rev h_face (h_poke = 208 - h_face) */
-static const int s_table_e[5]   = { 33, 66, 99, 132, 165 };
-static const int s_table_d[5]   = { 23, 47, 70, 94, 117 };
-static const int s_table_fwd[5] = { 145, 121, 98, 74, 51 };
-static const int s_table_rev[5] = { 63, 87, 110, 134, 157 };
+/* SPEC §5 sample table (v0.6.1): e, d, fwd h_face, rev h_face
+ * (h_poke = 208 - h_face); e=45 -> 136/72, e=90 -> 104/104, e=135 -> 72/136 */
+static const int s_table_e[3]   = { 45, 90, 135 };
+static const int s_table_d[3]   = { 32, 64, 96 };
+static const int s_table_fwd[3] = { 136, 104, 72 };
+static const int s_table_rev[3] = { 72, 104, 136 };
 
 static void check_layout(void)
 {
@@ -145,16 +146,14 @@ static void check_layout(void)
 
     /* contract d(e) = round_half_up(128 * e / 180) */
     expect(home_anim_d(0) == 0, "d(0)=0");
-    expect(home_anim_d(33) == 23, "d(33)=23");
-    expect(home_anim_d(66) == 47, "d(66)=47");
-    expect(home_anim_d(99) == 70, "d(99)=70");
-    expect(home_anim_d(132) == 94, "d(132)=94");
-    expect(home_anim_d(165) == 117, "d(165)=117");
+    expect(home_anim_d(45) == 32, "d(45)=32");
+    expect(home_anim_d(90) == 64, "d(90)=64");
+    expect(home_anim_d(135) == 96, "d(135)=96");
     expect(home_anim_d(180) == 128, "d(180)=128");
-    /* the retired V1.0 sample points are not part of the v1.1 contract */
-    expect(V1_ANIM_FRAMES == 5 && V1_ANIM_E_STEP == 33 && V1_ANIM_TICK_MS == 33 &&
-           V1_ANIM_T_MS == 180 && V1_ANIM_E_STEP * V1_ANIM_FRAMES == 165,
-           "v1.1 animation constants");
+    /* the retired v0.5.x 30 fps sample points are not part of the contract */
+    expect(V1_ANIM_FRAMES == 3 && V1_ANIM_E_STEP == 45 && V1_ANIM_TICK_MS == 50 &&
+           V1_ANIM_T_MS == 180 && V1_ANIM_E_STEP * V1_ANIM_FRAMES == 135,
+           "v0.6.1 animation constants");
 
     /* AC-06 static Face current */
     home_layout(0, 0, 180, &L);
@@ -172,8 +171,8 @@ static void check_layout(void)
     expect(rect_eq(&L.dot, 222, 80, 8, 8), "home_pokemcp dot");
     expect(L.target == 1, "home_pokemcp target");
 
-    /* AC-02: 5 sample points x 2 directions (10 layouts) */
-    for (int i = 0; i < 5; i++) {
+    /* AC-02: 3 sample points x 2 directions (6 layouts) */
+    for (int i = 0; i < 3; i++) {
         int e = s_table_e[i];
         int hf = s_table_fwd[i], hp = V1_STACK_H - s_table_fwd[i];
         home_layout(0, 1, e, &L);
@@ -203,7 +202,9 @@ static void check_layout(void)
     home_layout(1, 0, 180, &L);
     expect(L.card[0].h == 168 && L.card[1].h == 40, "anim rev settled");
 
-    /* visibility thresholds: h=87 no sub, h=88 sub; h=121 no hint, h=122 hint */
+    /* visibility thresholds: h=87 no sub, h=88 sub; h=121 no hint, h=122 hint.
+     * e=66/99 are mid-frame probes of the layout function here, not
+     * contract sample points (the sample points are 45/90/135 above). */
     home_layout(0, 1, 66, &L);       /* fwd e=66: Face 121 (<122), PokeMCP 87 (<88) */
     expect(L.card[0].h == 121 && L.card[0].h < V1_HINT_DY + 16, "e=66 Face: no hint");
     expect(L.card[1].h == 87 && L.card[1].h < V1_SUB_DY + 16, "e=66 PokeMCP: no sub");
@@ -229,10 +230,10 @@ static int diff_snap(int k)
     return n;
 }
 
-/* AC-17 ①: partial sequence from a full settled frame through e=33..165 to
- * the commit terminal frame; snapshot each partial frame, then render the
- * full-frame reference and require 0 px diff.  Prints the per-frame draw
- * count (SPEC §7.8: report information, not a gate beyond the budget). */
+/* AC-17 ①: partial sequence from a full settled frame through e=45/90/135
+ * to the commit terminal frame; snapshot each partial frame, then render
+ * the full-frame reference and require 0 px diff.  Prints the per-frame
+ * draw count (SPEC §7.8: report information, not a gate beyond the budget). */
 static void check_partial_sequence(const char *name, int from, int to,
                                    uint8_t bat0, uint8_t bat_term)
 {
@@ -240,7 +241,7 @@ static void check_partial_sequence(const char *name, int from, int to,
     /* the sequence must start on a full settled frame */
     render_home(from, from, 180, bat0);
     expect(render_draw_error_count() == 0, "partial base frame draw errors");
-    for (int k = 0; k < 5; k++) {
+    for (int k = 0; k < 3; k++) {
         s_draws = 0;
         s_draw_px = 0;
         render_home_partial(from, to, s_table_e[k], bat0);
@@ -251,14 +252,14 @@ static void check_partial_sequence(const char *name, int from, int to,
         printf("INFO %s\n", msg);
         expect(render_draw_error_count() == 0, "partial frame draw errors");
         expect(s_draws > 0 && s_draws <= 40,
-               "partial frame draw count inside the 33 ms feasible domain");
+               "partial frame draw count inside the 50 ms feasible domain");
         expect(s_draw_px == s_draws * W * 8,
                "every partial draw is one full 240x8 band");
     }
     s_draws = 0;
     s_draw_px = 0;
     render_home_partial(to, to, 180, bat_term);
-    memcpy(s_snap[5], s_canvas, sizeof(s_canvas));
+    memcpy(s_snap[3], s_canvas, sizeof(s_canvas));
     printf("INFO partial %s terminal e=180 bat=%u draws=%lu px=%lu\n", name,
            (unsigned)bat_term, (unsigned long)s_draws, (unsigned long)s_draw_px);
     expect(render_draw_error_count() == 0, "partial terminal frame draw errors");
@@ -269,8 +270,8 @@ static void check_partial_sequence(const char *name, int from, int to,
         expect(s_draws > 26, "battery change adds dirty bands (R9)");
     }
 
-    /* full-frame reference for each of the 6 frames: 0 px diff */
-    for (int k = 0; k < 5; k++) {
+    /* full-frame reference for each of the 4 frames: 0 px diff */
+    for (int k = 0; k < 3; k++) {
         render_home(from, to, s_table_e[k], bat0);
         snprintf(msg, sizeof(msg), "AC-17 0 px diff %s e=%d", name, s_table_e[k]);
         expect(diff_snap(k) == 0, msg);
@@ -278,7 +279,7 @@ static void check_partial_sequence(const char *name, int from, int to,
     render_home(to, to, 180, bat_term);
     snprintf(msg, sizeof(msg), "AC-17 0 px diff %s terminal bat=%u", name,
              (unsigned)bat_term);
-    expect(diff_snap(5) == 0, msg);
+    expect(diff_snap(3) == 0, msg);
 }
 
 static void check_partial_fallback(void)
@@ -287,14 +288,14 @@ static void check_partial_fallback(void)
     render_face_card();
     s_draws = 0;
     s_draw_px = 0;
-    render_home_partial(0, 1, 33, 87);
+    render_home_partial(0, 1, 45, 87);
     expect(s_draws > 40, "partial without a base frame falls back to full");
     expect(render_draw_error_count() == 0, "fallback draw errors");
 
     /* after a full settled frame the tracking is live again */
     render_home(0, 0, 180, 87);
     s_draws = 0;
-    render_home_partial(0, 1, 33, 87);
+    render_home_partial(0, 1, 45, 87);
     expect(s_draws > 0 && s_draws <= 40, "partial after full base is banded");
 }
 
@@ -357,20 +358,16 @@ typedef struct {
     int from, to, e;
 } scene_t;
 
-/* SPEC v1.1 §5.1 manifest scene_order (14 scenes) */
-static const scene_t s_scenes[14] = {
+/* SPEC v0.6.1 §5.1 manifest scene_order (10 scenes, mocks-v1.1-r2) */
+static const scene_t s_scenes[10] = {
     { "v11_home_face",           0, 0, 0, 180 },
     { "v11_home_pokemcp",        0, 1, 1, 180 },
-    { "v11_home_anim_fwd_e33",   3, 0, 1, 33  },
-    { "v11_home_anim_fwd_e66",   3, 0, 1, 66  },
-    { "v11_home_anim_fwd_e99",   3, 0, 1, 99  },
-    { "v11_home_anim_fwd_e132",  3, 0, 1, 132 },
-    { "v11_home_anim_fwd_e165",  3, 0, 1, 165 },
-    { "v11_home_anim_rev_e33",   3, 1, 0, 33  },
-    { "v11_home_anim_rev_e66",   3, 1, 0, 66  },
-    { "v11_home_anim_rev_e99",   3, 1, 0, 99  },
-    { "v11_home_anim_rev_e132",  3, 1, 0, 132 },
-    { "v11_home_anim_rev_e165",  3, 1, 0, 165 },
+    { "v11_home_anim_fwd_e45",   3, 0, 1, 45  },
+    { "v11_home_anim_fwd_e90",   3, 0, 1, 90  },
+    { "v11_home_anim_fwd_e135",  3, 0, 1, 135 },
+    { "v11_home_anim_rev_e45",   3, 1, 0, 45  },
+    { "v11_home_anim_rev_e90",   3, 1, 0, 90  },
+    { "v11_home_anim_rev_e135",  3, 1, 0, 135 },
     { "v11_face_card",           1, 0, 0, 0   },
     { "v11_pokemcp_card",        2, 0, 0, 0   },
 };
@@ -434,7 +431,7 @@ int main(int argc, char **argv)
 
     s_draws = 0;
     s_draw_px = 0;
-    for (int i = 0; i < 14; i++) {
+    for (int i = 0; i < 10; i++) {
         const scene_t *s = &s_scenes[i];
         char msg[128];
         /* decoder semantics (AC-17 ② / RAK4-M2-01): each MODP scene starts
@@ -488,7 +485,7 @@ int main(int argc, char **argv)
     expect(px(60, 80) == V1_COL_POKE, "pokemcp panel");
     expect(px(100, 86) == V1_COL_TILE, "pokemcp tile");
 
-    /* AC-17 ①: partial vs full, 12 frames (5 fwd + 5 rev + 2 terminals) */
+    /* AC-17 ①: partial vs full, 8 frames (3 fwd + 3 rev + 2 terminals) */
     check_partial_sequence("fwd", 0, 1, 87, 86);     /* terminal battery change (R9) */
     check_partial_sequence("rev", 1, 0, 87, 87);     /* terminal battery unchanged   */
     check_partial_fallback();
@@ -509,6 +506,6 @@ int main(int argc, char **argv)
         printf("FAILED %d\n", s_fails);
         return 1;
     }
-    printf("PASS test_cardhome_v1 (14 scenes, layout v1.1 AC-01/02, AC-17 partial 0 px diff, dump scenes on fresh 0x0000 canvas)\n");
+    printf("PASS test_cardhome_v1 (10 scenes, layout v1.1 AC-01/02, AC-17 partial 0 px diff, dump scenes on fresh 0x0000 canvas)\n");
     return 0;
 }

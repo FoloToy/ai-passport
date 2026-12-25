@@ -8,7 +8,7 @@
 
 #include "cardhome_sm.h"
 
-#define T 33u                    /* loop tick P (SPEC v1.1 §7.3) */
+#define T 50u                    /* loop tick P (SPEC v1.1 §7.3) */
 #define MAX_LOGS 256
 static char s_logs[MAX_LOGS][80];
 static int s_nlogs;
@@ -106,7 +106,7 @@ static void tick1(uint32_t now, ch_event_t ev)
 }
 
 /* run the animation from the current select tick to the commit tick
- * (5 intermediate frames + the commit tick = 6 ticks of 33 ms) */
+ * (3 intermediate frames then the commit tick: 4 ticks of 50 ms) */
 static void run_anim(uint32_t *now)
 {
     for (int i = 0; i < 10 && s_ctx.state == CH_ST_HOME_ANIM; i++) {
@@ -194,9 +194,9 @@ static void test_select_matrix(void)
             expect(s_ctx.state == CH_ST_HOME_ANIM && s_ctx.sel == (uint8_t)from,
                    "select enters HOME_ANIM, sel unchanged until commit");
             expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == from &&
-                   s_out.render.to == 1 - from && s_out.render.e == 33 &&
+                   s_out.render.to == 1 - from && s_out.render.e == 45 &&
                    s_out.render.partial && s_out.render.t_ms == 0,
-                   "select tick renders e=33 (partial, t=0)");
+                   "select tick renders e=45 (partial, t=0)");
             run_anim(&now);
             expect(s_ctx.state == (from ? CH_ST_HOME_FACE : CH_ST_HOME_POKEMCP),
                    "commit lands on target state");
@@ -218,12 +218,14 @@ static void test_select_matrix(void)
 
 static void test_anim_frames(void)
 {
-    /* AC-04 / AC-05 (v1.1): five intermediate frames e=33/66/99/132/165 on
-     * the 33 ms tick; commit on the first tick with elapsed >= 180 ms
-     * after all five were drawn (nominal dur_ms = 6 * 33 = 198).
+    /* AC-04 / AC-05 (v0.6.1): three intermediate frames e=45/90/135 on the
+     * 50 ms tick; commit on the first tick with elapsed >= 180 ms after all
+     * three were drawn.  Tick count (SPEC v0.6.1 AC-05): select tick t=0
+     * draws e=45, t=50 draws e=90, t=100 draws e=135, t=150 (elapsed
+     * 150 < 180) does not commit, t=200 commits (nominal 200 ms).
      * Every animation frame and the commit terminal frame are `partial`
      * (band-compose, §7.8 ④); t= counts from the select tick. */
-    static const int es[5] = { 33, 66, 99, 132, 165 };
+    static const int es[3] = { 45, 90, 135 };
     make_ctx();
     boot(CH_RESTORE_OK, 0, 0);
     s_nlogs = 0;
@@ -231,25 +233,25 @@ static void test_anim_frames(void)
     tick1(now, CH_EV_DOWN);
     expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == es[0] &&
            s_out.render.from == 0 && s_out.render.to == 1,
-           "frame 1 e=33");
+           "frame 1 e=45");
     expect(s_out.render.measure && s_out.render.partial && s_out.render.t_ms == 0,
            "frame 1 measured + partial + t=0");
-    for (int i = 1; i < 5; i++) {
+    for (int i = 1; i < 3; i++) {
         now += T;
         tick(now, NULL, 0);
         expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == es[i],
-               "frame e = 33 * n");
+               "frame e = 45 * n");
         expect(s_out.render.measure && s_out.render.partial &&
                s_out.render.t_ms == (uint32_t)(i * (int)T),
-               "frame measured + partial + t = n * 33");
+               "frame measured + partial + t = n * 50");
     }
     now += T;
-    tick(now, NULL, 0);                      /* elapsed 165: no frame */
-    expect(s_ctx.state == CH_ST_HOME_ANIM, "e=165 still animating");
-    expect(s_out.render.kind == CH_RENDER_NONE, "no sixth intermediate frame");
+    tick(now, NULL, 0);                      /* elapsed 150: no frame */
+    expect(s_ctx.state == CH_ST_HOME_ANIM, "elapsed 150 still animating");
+    expect(s_out.render.kind == CH_RENDER_NONE, "no fourth intermediate frame");
     now += T;
-    tick(now, NULL, 0);                      /* elapsed 198: commit */
-    expect(s_ctx.state == CH_ST_HOME_POKEMCP && s_ctx.sel == 1, "commit at e=198");
+    tick(now, NULL, 0);                      /* elapsed 200: commit */
+    expect(s_ctx.state == CH_ST_HOME_POKEMCP && s_ctx.sel == 1, "commit at elapsed 200");
     expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 1 &&
            s_out.render.to == 1 && s_out.render.e == 180, "commit renders settled frame");
     expect(s_out.render.measure && s_out.render.partial,
@@ -257,31 +259,31 @@ static void test_anim_frames(void)
     expect(s_out.render.t_ms == 0, "settled frame carries no t");
     expect_log(0, "ui: key=DOWN state=HOME_FACE sel=0 entered=0", "anim key line");
     expect_log(1, "ui: select from=0 to=1", "anim select line");
-    expect_log(2, "ui: commit sel=1 save=ok dur_ms=198", "anim commit line");
+    expect_log(2, "ui: commit sel=1 save=ok dur_ms=200", "anim commit line");
     expect(s_nlogs == 3, "no intermediate-frame logs");
 
-    /* reverse direction: 1 -> 0, frames 33..165, commit sel=0 at 198 ms */
+    /* reverse direction: 1 -> 0, frames 45/90/135, commit sel=0 at 200 ms */
     make_ctx();
     boot(CH_RESTORE_OK, 1, 0);
     s_nlogs = 0;
     now = T;
     tick1(now, CH_EV_UP);
     expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 1 &&
-           s_out.render.to == 0 && s_out.render.e == 33, "rev frame e=33");
-    for (int i = 1; i < 5; i++) {
+           s_out.render.to == 0 && s_out.render.e == 45, "rev frame e=45");
+    for (int i = 1; i < 3; i++) {
         now += T;
         tick(now, NULL, 0);
         expect(s_out.render.e == es[i] && s_out.render.from == 1 &&
-               s_out.render.to == 0 && s_out.render.partial, "rev frame e=33*n");
+               s_out.render.to == 0 && s_out.render.partial, "rev frame e=45*n");
     }
-    now += T; tick(now, NULL, 0);            /* elapsed 165 */
-    expect(s_out.render.kind == CH_RENDER_NONE, "rev e=165 tick no frame");
-    now += T; tick(now, NULL, 0);            /* elapsed 198: commit */
+    now += T; tick(now, NULL, 0);            /* elapsed 150 */
+    expect(s_out.render.kind == CH_RENDER_NONE, "rev elapsed 150 tick no frame");
+    now += T; tick(now, NULL, 0);            /* elapsed 200: commit */
     expect(s_ctx.state == CH_ST_HOME_FACE && s_ctx.sel == 0, "rev commit");
     expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 0 &&
            s_out.render.to == 0 && s_out.render.partial, "rev commit terminal partial");
     expect_log(1, "ui: select from=1 to=0", "rev select line");
-    expect_log(2, "ui: commit sel=0 save=ok dur_ms=198", "rev commit line");
+    expect_log(2, "ui: commit sel=0 save=ok dur_ms=200", "rev commit line");
 }
 
 static void test_anim_dropped(void)
@@ -294,19 +296,20 @@ static void test_anim_dropped(void)
     uint32_t now = T;
     tick1(now, CH_EV_DOWN);                 /* select at t0 */
     expect_log(1, "ui: select from=0 to=1", "window select");
-    now += T;                              /* t0+33: two keys in one tick */
+    now += T;                              /* t0+50: two keys in one tick */
     ch_event_t two[2] = { CH_EV_DOWN, CH_EV_UP };
     tick(now, two, 2);
     expect(s_nlogs == 2, "window key not logged on arrival");
-    now += T; tick1(now, CH_EV_OK);          /* t0+66 */
-    now += T; tick1(now, CH_EV_LONG_OK);     /* t0+99 */
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == 90,
+           "frame e=90 drawn while keys wait");
+    now += T; tick1(now, CH_EV_OK);          /* t0+100 */
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == 135,
+           "last frame e=135 drawn while keys wait");
+    now += T; tick1(now, CH_EV_LONG_OK);     /* t0+150 */
     expect(s_nlogs == 2, "still silent before commit tick");
-    expect(s_ctx.state == CH_ST_HOME_ANIM, "still animating at e=99");
-    now += T; tick(now, NULL, 0);            /* t0+132: frame e=165 */
-    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.e == 165,
-           "last frame e=165 drawn while keys wait");
-    now += T; tick(now, NULL, 0);            /* t0+165: no frame */
-    now += T; tick(now, NULL, 0);            /* t0+198: commit tick */
+    expect(s_ctx.state == CH_ST_HOME_ANIM, "still animating at elapsed 150");
+    expect(s_out.render.kind == CH_RENDER_NONE, "elapsed 150 tick no frame");
+    now += T; tick(now, NULL, 0);            /* t0+200: commit tick */
     expect(s_ctx.state == CH_ST_HOME_POKEMCP && s_ctx.sel == 1, "commit after drops");
     expect(s_nlogs == 2 + 4 * 2 + 1, "4 key+dropped pairs then commit");
     const char *evs[4] = { "DOWN", "UP", "OK", "LONG_OK" };
@@ -317,7 +320,7 @@ static void test_anim_dropped(void)
         snprintf(want, sizeof(want), "ui: dropped key=%s (anim)", evs[i]);
         expect_log(3 + i * 2, want, "drain dropped line");
     }
-    expect_log(10, "ui: commit sel=1 save=ok dur_ms=198", "commit after drain");
+    expect_log(10, "ui: commit sel=1 save=ok dur_ms=200", "commit after drain");
     expect(count_log("ui: open") == 0, "no open from dropped OK");
     expect(count_log("ui: select") == 1, "only one select");
 
@@ -411,7 +414,7 @@ static void test_happy(void)
     expect(s_out.render.kind == CH_RENDER_FACE_CARD, "happy renders face frame");
     expect(s_ctx.state == CH_ST_CARD_FACE, "happy keeps CARD_FACE");
 
-    /* 198 ms (6 ticks) later another short key restarts 900 ms */
+    /* 300 ms (6 ticks) later another short key restarts 900 ms */
     for (int i = 0; i < 6; i++) { now += T; tick(now, NULL, 0); }
     expect(s_ctx.happy && s_ctx.happy_left_ms == 900 - 6 * T, "happy countdown");
     tick1(now, CH_EV_OK);
@@ -421,7 +424,7 @@ static void test_happy(void)
 
     /* 900 ms with no key -> idle frame, no log */
     int before = s_nlogs;
-    for (int i = 0; i < 28; i++) { now += T; tick(now, NULL, 0); }
+    for (int i = 0; i < 18; i++) { now += T; tick(now, NULL, 0); }
     expect(!s_ctx.happy && s_ctx.happy_left_ms == 0, "happy expired at 900 ms");
     expect(s_out.render.kind == CH_RENDER_FACE_CARD, "expiry renders idle frame");
     expect(s_nlogs == before, "expiry logs nothing");
@@ -477,7 +480,7 @@ static void test_nvs(void)
     tick1(now, CH_EV_DOWN);                  /* 0 -> 1 */
     run_anim(&now);
     expect(s_saves == 1 && s_save_val == 1, "first commit writes (unknown -> 1)");
-    expect(find_log("ui: commit sel=1 save=ok dur_ms=198", 0) >= 0, "save=ok");
+    expect(find_log("ui: commit sel=1 save=ok dur_ms=200", 0) >= 0, "save=ok");
 
     /* back to 0: value differs -> write */
     now += T;
@@ -505,7 +508,7 @@ static void test_nvs(void)
     tick1(now, CH_EV_DOWN);                  /* 1 -> 0, write fails */
     run_anim(&now);
     expect(s_saves == 1, "failed write attempted once");
-    expect(find_log("ui: commit sel=0 save=failed dur_ms=198", 0) >= 0, "save=failed");
+    expect(find_log("ui: commit sel=0 save=failed dur_ms=200", 0) >= 0, "save=failed");
     expect(s_ctx.saved_sel == 1, "failed write keeps saved value");
     expect(s_ctx.state == CH_ST_HOME_FACE && s_ctx.sel == 0, "UI continues after failure");
     s_save_ok = true;
@@ -545,12 +548,12 @@ static void test_power(void)
     make_ctx();
     boot(CH_RESTORE_OK, 0, 0);
     uint32_t now = 0;
-    for (int i = 0; i < 1818; i++) { now += T; tick(now, NULL, 0); }  /* 59.994 s */
-    expect(s_ctx.power == CH_PWR_ON, "59.994 s still on");
-    now += T; tick(now, NULL, 0);           /* 60.027 s */
+    for (int i = 0; i < 1199; i++) { now += T; tick(now, NULL, 0); }  /* 59.950 s */
+    expect(s_ctx.power == CH_PWR_ON, "59.950 s still on");
+    now += T; tick(now, NULL, 0);           /* 60.000 s */
     expect(s_ctx.power == CH_PWR_DIM, "60 s dim");
     expect(s_out.power_set && s_out.power == CH_PWR_DIM, "dim power request");
-    expect_log(s_nlogs - 1, "ui: power=dim (idle_ms=60027)", "dim log");
+    expect_log(s_nlogs - 1, "ui: power=dim (idle_ms=60000)", "dim log");
     expect(s_ctx.state == CH_ST_HOME_FACE && s_ctx.sel == 0, "dim keeps state/sel");
 
     /* DIM key: light restored, key applied (DOWN switches card) */
@@ -565,10 +568,10 @@ static void test_power(void)
 
     /* idle to OFF: 180 s from the last key */
     uint32_t t_last = now;
-    for (int i = 0; i < 5455; i++) { now += T; tick(now, NULL, 0); }
+    for (int i = 0; i < 3600; i++) { now += T; tick(now, NULL, 0); }
     expect(s_ctx.power == CH_PWR_OFF, "180 s off");
-    expect(find_log("ui: power=off (idle_ms=180015)", 0) >= 0, "off log");
-    expect(now - t_last == 5455 * T, "off inside the 180 s tick window");
+    expect(find_log("ui: power=off (idle_ms=180000)", 0) >= 0, "off log");
+    expect(now - t_last == 3600 * T, "off inside the 180 s tick window");
     expect(s_ctx.state == CH_ST_HOME_POKEMCP && s_ctx.sel == 1, "off keeps sel");
 
     /* OFF + OK: wake only, key consumed (no open, no happy) */
@@ -587,7 +590,7 @@ static void test_power(void)
     expect(s_saves == 1, "wake does not write NVS");
 
     /* OFF + LONG_OK: wake only */
-    for (int i = 0; i < 5455; i++) { now += T; tick(now, NULL, 0); }
+    for (int i = 0; i < 3600; i++) { now += T; tick(now, NULL, 0); }
     expect(s_ctx.power == CH_PWR_OFF, "off again");
     s_nlogs = 0;
     now += T;
@@ -601,7 +604,7 @@ static void test_power(void)
     boot(CH_RESTORE_OK, 0, 0);
     now = T;
     tick1(now, CH_EV_OK);                    /* CARD_FACE */
-    for (int i = 0; i < 5455; i++) { now += T; tick(now, NULL, 0); }
+    for (int i = 0; i < 3600; i++) { now += T; tick(now, NULL, 0); }
     expect(s_ctx.power == CH_PWR_OFF && s_ctx.state == CH_ST_CARD_FACE, "off in card page");
     s_nlogs = 0;
     now += T;
@@ -651,9 +654,9 @@ static void test_measure_flags(void)
     uint32_t now = T;
     tick1(now, CH_EV_DOWN);
     expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 0 &&
-           s_out.render.to == 1 && s_out.render.e == 33 && s_out.render.measure &&
+           s_out.render.to == 1 && s_out.render.e == 45 && s_out.render.measure &&
            s_out.render.partial && s_out.render.t_ms == 0,
-           "measure: anim e=33 flagged partial, t=0");
+           "measure: anim e=45 flagged partial, t=0");
     int frames = 1;
     while (frames < (int)CH_ANIM_FRAMES) {
         now += T; tick(now, NULL, 0);
@@ -661,14 +664,14 @@ static void test_measure_flags(void)
                s_out.render.e == (int)CH_ANIM_E_STEP * (frames + 1) &&
                s_out.render.measure && s_out.render.partial &&
                s_out.render.t_ms == (uint32_t)frames * T,
-               "measure: anim frame flagged partial, t=n*33");
+               "measure: anim frame flagged partial, t=n*50");
         frames++;
     }
-    expect((int)CH_ANIM_FRAMES == 5 && CH_ANIM_E_STEP == 33 && CH_TICK_MS == 33 &&
-           CH_T_ANIM_MS == 180, "v1.1 animation constants");
-    now += T; tick(now, NULL, 0);            /* elapsed 165: no frame */
-    expect(s_out.render.kind == CH_RENDER_NONE, "measure: e=165 tick no frame");
-    now += T; tick(now, NULL, 0);            /* elapsed 198: commit */
+    expect((int)CH_ANIM_FRAMES == 3 && CH_ANIM_E_STEP == 45 && CH_TICK_MS == 50 &&
+           CH_T_ANIM_MS == 180, "v0.6.1 animation constants");
+    now += T; tick(now, NULL, 0);            /* elapsed 150: no frame */
+    expect(s_out.render.kind == CH_RENDER_NONE, "measure: elapsed 150 tick no frame");
+    now += T; tick(now, NULL, 0);            /* elapsed 200: commit */
     expect(s_ctx.state == CH_ST_HOME_POKEMCP &&
            s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 1 &&
            s_out.render.to == 1 && s_out.render.e == 180 && s_out.render.measure &&
@@ -701,7 +704,7 @@ static void test_measure_flags(void)
     make_ctx();
     boot(CH_RESTORE_OK, 0, 0);
     now = 0;
-    for (int i = 0; i < 5455; i++) { now += T; tick(now, NULL, 0); }
+    for (int i = 0; i < 3600; i++) { now += T; tick(now, NULL, 0); }
     expect(s_ctx.power == CH_PWR_OFF, "measure: idle off reached");
     now += T;
     tick1(now, CH_EV_OK);

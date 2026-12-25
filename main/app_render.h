@@ -39,11 +39,11 @@
 #define V1_FOOTER_Y        291
 #define V1_STATUS_Y        14
 #define V1_ANIM_T_MS       180
-/* V1.1 animation contract (SPEC v1.1 §7.3): tick P = 33 ms, 5 intermediate
- * frames e = 33/66/99/132/165, T = 180 ms unchanged. */
-#define V1_ANIM_TICK_MS    33
-#define V1_ANIM_FRAMES     5
-#define V1_ANIM_E_STEP     33
+/* V1.1 animation contract (SPEC v1.1 §7.3, v0.6.1): tick P = 50 ms, 3
+ * intermediate frames e = 45/90/135, T = 180 ms unchanged. */
+#define V1_ANIM_TICK_MS    50
+#define V1_ANIM_FRAMES     3
+#define V1_ANIM_E_STEP     45
 
 #define V1_CARD_FACE       0
 #define V1_CARD_POKEMCP    1
