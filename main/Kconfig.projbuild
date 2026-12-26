@@ -45,11 +45,31 @@ menu "Mochi companion app"
         config MOCHI_FAULT_LAST_CARD_MISSING
             bool "missing: first read reports NOT_FOUND"
         config MOCHI_FAULT_LAST_CARD_GARBAGE
-            bool "garbage: first read returns value 0x02 (>=2 fallback)"
+            bool "garbage: first read returns value 0x03 (>=3 fallback)"
         config MOCHI_FAULT_LAST_CARD_READ_ERROR
             bool "read_error: first read fails"
         config MOCHI_FAULT_LAST_CARD_WRITE_FAIL_ONCE
             bool "write_fail_once: first last_card commit fails once"
+    endchoice
+
+    choice WIFISET_FAULT_STA
+        prompt "WiFi Setting STA fault injection (test only, WIFISET-V1 §4.7)"
+        default WIFISET_FAULT_STA_NONE
+        help
+            Test builds only: skip the real STA connect and inject one STA
+            failure result, so ws_fail_pass / ws_fail_notfound / ws_fail_other
+            reproduce without a wrong password or a missing AP. The release
+            build keeps this at none; the injection symbol
+            wifiset_fault_sta_arm must be absent from the release ELF (nm).
+
+        config WIFISET_FAULT_STA_NONE
+            bool "none (release)"
+        config WIFISET_FAULT_STA_PASS
+            bool "pass: inject reason 202 (wrong password -> ws_fail_pass)"
+        config WIFISET_FAULT_STA_NOTFOUND
+            bool "notfound: inject reason 201 (no AP -> ws_fail_notfound)"
+        config WIFISET_FAULT_STA_OTHER
+            bool "other: inject an out-of-table reason (-> ws_fail_other)"
     endchoice
 
     config MOCHI_KEY_SCRIPT_ENABLE

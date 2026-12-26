@@ -21,6 +21,9 @@
 
 #include "app_render.h"
 #include "cardhome_sm.h"
+#include "wifi_sm.h"
+#include "wifi_port.h"
+#include "wifiset_golden.h"
 #if CONFIG_MOCHI_DEBUG_DUMP
 #include "capture_port.h"        /* debug variant: MODP streaming dump port */
 #endif
@@ -33,6 +36,7 @@
 #include "state_machine.h"       /* fw_state_t for the BLE ACK byte 1      */
 
 #include "esp_log.h"
+#include "esp_random.h"          /* esp_fill_random() for the AP password  */
 #include "esp_system.h"          /* esp_get_free_heap_size() (AC-19)       */
 #include "esp_timer.h"
 #include "nvs.h"
@@ -44,6 +48,8 @@
 const sync_io_t *mochi_ble_io(void);
 esp_err_t mochi_ble_start(sync_ctx_t *sync);
 void mochi_ble_pump(void);
+void mochi_ble_stop(void);
+bool mochi_ble_is_stopped(void);
 bool mochi_ble_load_stored(uint8_t *buf, size_t *len, uint32_t *seq);
 
 static const char *TAG = "mochi";
@@ -62,6 +68,8 @@ _Static_assert((int)BSP_BTN_BACK  == PORT_BTN_BACK,  "btn id drift");
 
 static ch_ctx_t   s_ctx;
 static sync_ctx_t s_sync;
+static wf_ctx_t   s_wf;          /* WIFISET-V1 card sub-state machine      */
+static bool       s_ble_stopped; /* BLE torn down for the WiFi card        */
 static uint8_t    s_battery_pct;
 static uint16_t   s_draw_error_logged;
 
@@ -102,6 +110,13 @@ static bool sm_save_last_card(void *user, uint8_t value)
     return err == ESP_OK;
 }
 
+/* WIFISET-V1: AP password entropy from the hardware RNG (io.rng port). */
+static void wf_rng(void *user, uint8_t *out, size_t n)
+{
+    (void)user;
+    esp_fill_random(out, n);
+}
+
 /* AC-01 / AC-02 / AC-03: read + classify last_card (never erases NVS). */
 static ch_restore_t read_last_card(uint8_t *out_sel)
 {
@@ -109,8 +124,9 @@ static ch_restore_t read_last_card(uint8_t *out_sel)
 #if CONFIG_MOCHI_FAULT_LAST_CARD_MISSING
     return ch_classify_last_card(CH_NVS_NOT_FOUND, 0, 0, out_sel);
 #elif CONFIG_MOCHI_FAULT_LAST_CARD_GARBAGE
-    /* SPEC §7.5-2: fixed injected value 0x02 (>=2 -> garbage fallback) */
-    return ch_classify_last_card(CH_NVS_OK, 1, 0x02, out_sel);
+    /* fixed injected value 0x03 (>=3 -> garbage fallback; 0/1/2 are the
+     * three CARD HOME cards of WIFISET-V1) */
+    return ch_classify_last_card(CH_NVS_OK, 1, 0x03, out_sel);
 #elif CONFIG_MOCHI_FAULT_LAST_CARD_READ_ERROR
     return ch_classify_last_card(CH_NVS_READ_ERROR, 0, 0, out_sel);
 #else
@@ -379,52 +395,60 @@ static uint8_t key_script_inject(ch_event_t *evs, uint8_t n, uint32_t t_ms)
 /* ------------------- debug variant: capture scenes (§7.5-1) ------------- */
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
-/* manifest.json scene_order (10 acceptance scenes, SPEC v1.1 v0.6.1 §5.1):
- * two settled Home frames, 6 animation frames (e=45/90/135 fwd/rev) and
- * the two card pages.  Each animation scene is the full settled `from`
- * frame followed by one band-compose partial frame (AC-17 ②), so every
- * scene is self-contained on the decoder's 0x0000 canvas and the L1 dump
- * also verifies the partial path.  The boot render itself was already
- * closed as v11_boot_home before this table runs (dump = 10 + 1 = 11). */
+/* WIFISET-V1 §3 manifest scene_order (29 scenes: 11 static + 18 animation).
+ * The boot frame (scene 1 of the dump, compared against ws_home_face like
+ * RAK-4's v11_boot_home) was already closed before this table runs.
+ * Static: 3 settled Home frames + 8 WiFi Setting scenes; animation: the 6
+ * directed 3-card transitions (0->1, 1->2, 2->0, 1->0, 2->1, 0->2) x
+ * e = 45/90/135.  Every animation scene is the full `from` frame followed
+ * by the band-compose partial frame (same self-contained pattern as RAK-4).
+ * The WiFi scenes use the fixed golden parameter set (wifiset_golden.h) so
+ * the device dump and the host golden match pixel for pixel. */
 static const struct {
-    uint8_t kind;       /* 0 home full, 1 face page, 2 pokemcp page, 3 home partial */
+    uint8_t kind;       /* 0 home full, 3 home anim, 4 wifi scene           */
     uint8_t from, to;
     int16_t e;
-} s_v11_scenes[10] = {
-    { 0, 0, 0, 180 },   /* v11_home_face          */
-    { 0, 1, 1, 180 },   /* v11_home_pokemcp       */
-    { 3, 0, 1, 45  },   /* v11_home_anim_fwd_e45  */
-    { 3, 0, 1, 90  },   /* v11_home_anim_fwd_e90  */
-    { 3, 0, 1, 135 },   /* v11_home_anim_fwd_e135 */
-    { 3, 1, 0, 45  },   /* v11_home_anim_rev_e45  */
-    { 3, 1, 0, 90  },   /* v11_home_anim_rev_e90  */
-    { 3, 1, 0, 135 },   /* v11_home_anim_rev_e135 */
-    { 1, 0, 0, 0   },   /* v11_face_card          */
-    { 2, 0, 0, 0   },   /* v11_pokemcp_card       */
+    uint8_t wifi_scene;
+} s_ws_scenes[29] = {
+    { 0, 0, 0, 180, 0 },   /* ws_home_face        */
+    { 0, 1, 1, 180, 0 },   /* ws_home_poke        */
+    { 0, 2, 2, 180, 0 },   /* ws_home_wifi        */
+    { 4, 0, 0,   0, WIFI_SCENE_QR },            /* ws_qr             */
+    { 4, 0, 0,   0, WIFI_SCENE_WAIT },          /* ws_wait           */
+    { 4, 0, 0,   0, WIFI_SCENE_JOIN },          /* ws_join           */
+    { 4, 0, 0,   0, WIFI_SCENE_DONE },          /* ws_ok (WF_DONE)   */
+    { 4, 0, 0,   0, WIFI_SCENE_FAIL_PASS },     /* ws_fail_pass      */
+    { 4, 0, 0,   0, WIFI_SCENE_FAIL_NOTFOUND }, /* ws_fail_notfound  */
+    { 4, 0, 0,   0, WIFI_SCENE_FAIL_OTHER },    /* ws_fail_other     */
+    { 4, 0, 0,   0, WIFI_SCENE_TIMEOUT },       /* ws_timeout        */
+    { 3, 0, 1,  45, 0 }, { 3, 0, 1,  90, 0 }, { 3, 0, 1, 135, 0 },
+    { 3, 1, 2,  45, 0 }, { 3, 1, 2,  90, 0 }, { 3, 1, 2, 135, 0 },
+    { 3, 2, 0,  45, 0 }, { 3, 2, 0,  90, 0 }, { 3, 2, 0, 135, 0 },
+    { 3, 1, 0,  45, 0 }, { 3, 1, 0,  90, 0 }, { 3, 1, 0, 135, 0 },
+    { 3, 2, 1,  45, 0 }, { 3, 2, 1,  90, 0 }, { 3, 2, 1, 135, 0 },
+    { 3, 0, 2,  45, 0 }, { 3, 0, 2,  90, 0 }, { 3, 0, 2, 135, 0 },
 };
 
-static void capture_v11_scenes(void)
+static void capture_wifiset_scenes(void)
 {
-    for (int i = 0; i < 10; i++) {
-        uint8_t kind = s_v11_scenes[i].kind;
-        uint8_t from = s_v11_scenes[i].from;
-        uint8_t to = s_v11_scenes[i].to;
-        int16_t e = s_v11_scenes[i].e;
+    for (int i = 0; i < 29; i++) {
+        uint8_t kind = s_ws_scenes[i].kind;
+        uint8_t from = s_ws_scenes[i].from;
+        uint8_t to = s_ws_scenes[i].to;
+        int16_t e = s_ws_scenes[i].e;
         if (kind == 0) {
             render_home(from, to, e, s_battery_pct);
-        } else if (kind == 1) {
-            render_face_card();
-        } else if (kind == 2) {
-            render_pokemcp_card();
+        } else if (kind == 4) {
+            wifi_view_t v;
+            v.scene = (wifi_scene_t)s_ws_scenes[i].wifi_scene;
+            v.ap_ssid = WIFISET_GOLDEN_AP_SSID;
+            v.ap_pass = WIFISET_GOLDEN_AP_PASS;
+            v.ssid = WIFISET_GOLDEN_SSID;
+            v.ip = WIFISET_GOLDEN_IP;
+            render_wifi(&v);
         } else {
-            /* AC-17 ②: every animation scene is a self-contained partial
-             * redraw sequence -- the settled `from` frame in full, then the
-             * band-compose partial frame `e` in the same scene.  The
-             * decoder starts every scene canvas at 0x0000, so the base
-             * frame must be part of the scene (RAK4-M2-01: a scene that
-             * carried only the 26 dirty bands left the footer and status
-             * rows 0x0000 and failed L1 gate 1/2).  The last draws of the
-             * scene are still the partial path's dirty bands. */
+            /* self-contained animation scene: settled `from` frame in
+             * full, then the band-compose partial frame `e` */
             render_home(from, from, V1_ANIM_T_MS, s_battery_pct);
             render_home_partial(from, to, e, s_battery_pct);
         }
@@ -467,6 +491,20 @@ static void app_task(void *arg)
         ch_power_t prev_power = s_ctx.power;
         ch_out_t out;
         ch_tick(&s_ctx, evs, n, now, &out);
+        /* WIFISET-V1: entering the card stops BLE once, then the pre heap
+         * sample is taken before esp_wifi_init (SPEC §4.5). */
+        if (out.wifi_enter) {
+            if (!s_ble_stopped) {
+                mochi_ble_stop();
+                s_ble_stopped = true;
+                s_sync.advertising = false;
+                s_sync.window_left_ms = 0;
+            }
+            wifiset_on_enter(&s_wf);
+        }
+        wifiset_apply_acts(&s_wf, now);
+        wifiset_poll(&s_wf, now);
+        wifiset_apply_acts(&s_wf, now);
 #if !CONFIG_MOCHI_DEBUG_DUMP
         if (s_ctx.state == CH_ST_HOME_ANIM && !s_anim_window) {
             /* AC-08 before_switch: sampled when the window opens, in the
@@ -478,8 +516,12 @@ static void app_task(void *arg)
         }
 #endif
         apply_out(&out);
+        if (s_ctx.state == CH_ST_CARD_WIFI && wf_take_dirty(&s_wf)) {
+            wifiset_paint(&s_wf);
+        }
 
-        if (prev_power == CH_PWR_OFF && s_ctx.power == CH_PWR_ON) {
+        if (!s_ble_stopped && prev_power == CH_PWR_OFF &&
+            s_ctx.power == CH_PWR_ON) {
             /* wake from OFF (old A_OUT wake): open the BLE sync window */
             sync_start_window(&s_sync, SYNC_ADV_WINDOW_MS);
         }
@@ -490,7 +532,8 @@ static void app_task(void *arg)
             if (b != s_battery_pct) {
                 s_battery_pct = b;
                 if (s_ctx.state == CH_ST_HOME_FACE ||
-                    s_ctx.state == CH_ST_HOME_POKEMCP) {
+                    s_ctx.state == CH_ST_HOME_POKEMCP ||
+                    s_ctx.state == CH_ST_HOME_WIFISET) {
                     /* battery redraw: render only, never a measured frame
                      * (SPEC §7.4: no perf line); full frame (§7.8 ④) */
                     render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS,
@@ -499,9 +542,11 @@ static void app_task(void *arg)
             }
         }
 
-        mochi_ble_pump();
-        sync_set_state(&s_sync, map_fw_state(&s_ctx));
-        sync_tick(&s_sync, LOOP_MS);
+        if (!s_ble_stopped) {
+            mochi_ble_pump();
+            sync_set_state(&s_sync, map_fw_state(&s_ctx));
+            sync_tick(&s_sync, LOOP_MS);
+        }
 
         loop_next_us += (int64_t)LOOP_MS * 1000;
         int64_t rem_us = loop_next_us - esp_timer_get_time();
@@ -522,6 +567,16 @@ void app_main(void)
     if (err == ESP_ERR_NVS_NO_FREE_PAGES || err == ESP_ERR_NVS_NEW_VERSION_FOUND) {
         ESP_ERROR_CHECK(nvs_flash_erase());
         ESP_ERROR_CHECK(nvs_flash_init());
+    }
+
+    /* WIFISET-V1: boot read of the NVS wifi namespace (`wf: nvs load has=`),
+     * the AP SSID from the STA MAC tail, then the wf state machine. */
+    wf_io_t wio = { sm_log, NULL, wf_rng, NULL };
+    wf_init(&s_wf, &wio);
+    (void)wifiset_boot(&s_wf);
+    char ap_ssid[WF_AP_SSID_MAX + 1];
+    if (wifiset_make_ap_ssid(ap_ssid)) {
+        (void)wf_set_ap_ssid(&s_wf, ap_ssid);
     }
 
     ESP_ERROR_CHECK(bsp_display_init());
@@ -582,6 +637,7 @@ void app_main(void)
     /* AC-01/02/03: restore last_card once, before the first render */
     ch_io_t io = { sm_log, NULL, sm_save_last_card, NULL };
     ch_init(&s_ctx, &io);
+    s_ctx.wf = &s_wf;
     uint8_t sel = 0;
     ch_restore_t reason = read_last_card(&sel);
     ch_out_t boot_out;
@@ -594,8 +650,8 @@ void app_main(void)
 #endif
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
-    capture_end_scene();             /* close v11_boot_home */
-    capture_v11_scenes();            /* 10 scenes in manifest scene_order */
+    capture_end_scene();             /* close the boot home frame */
+    capture_wifiset_scenes();        /* 29 scenes in manifest scene_order */
     capture_disarm();
     /* the console dump is done; show the real screen again */
     render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS, s_battery_pct);

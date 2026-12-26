@@ -124,8 +124,10 @@ static void test_classify(void)
            "classify ok 1");
     expect(ch_classify_last_card(CH_NVS_NOT_FOUND, 0, 0, &sel) == CH_RESTORE_MISSING && sel == 0,
            "classify missing");
-    expect(ch_classify_last_card(CH_NVS_OK, 1, 2, &sel) == CH_RESTORE_GARBAGE && sel == 0,
-           "classify value 2 garbage");
+    expect(ch_classify_last_card(CH_NVS_OK, 1, 2, &sel) == CH_RESTORE_OK && sel == 2,
+           "classify ok 2 (WiFi Setting)");
+    expect(ch_classify_last_card(CH_NVS_OK, 1, 3, &sel) == CH_RESTORE_GARBAGE && sel == 0,
+           "classify value 3 garbage");
     expect(ch_classify_last_card(CH_NVS_OK, 1, 0xFF, &sel) == CH_RESTORE_GARBAGE && sel == 0,
            "classify value 0xFF garbage");
     expect(ch_classify_last_card(CH_NVS_OK, 2, 0, &sel) == CH_RESTORE_GARBAGE,
@@ -174,12 +176,25 @@ static void test_boot(void)
     expect(s_ctx.state == CH_ST_HOME_FACE && s_ctx.saved_sel == -1, "boot read_error state");
 }
 
+static const char *home_name(int sel)
+{
+    return (sel == 0) ? "HOME_FACE" : (sel == 1) ? "HOME_POKEMCP" : "HOME_WIFISET";
+}
+
+static ch_state_t home_st(int sel)
+{
+    return (sel == 0) ? CH_ST_HOME_FACE
+         : (sel == 1) ? CH_ST_HOME_POKEMCP : CH_ST_HOME_WIFISET;
+}
+
 static void test_select_matrix(void)
 {
-    /* AC-07: UP and DOWN both wrap to the other card, both directions */
+    /* WIFISET-V1 §4.1 / AC-1: 3 cards (0 Face, 1 PokeMCP, 2 WiFi Setting);
+     * UP = previous (-1 mod 3), DOWN = next (+1 mod 3); both wrap. */
     const ch_event_t keys[2] = { CH_EV_UP, CH_EV_DOWN };
-    for (int from = 0; from < 2; from++) {
+    for (int from = 0; from < 3; from++) {
         for (int k = 0; k < 2; k++) {
+            int to = (keys[k] == CH_EV_DOWN) ? (from + 1) % 3 : (from + 2) % 3;
             make_ctx();
             boot(CH_RESTORE_OK, (uint8_t)from, 0);
             s_nlogs = 0;
@@ -187,30 +202,29 @@ static void test_select_matrix(void)
             tick1(now, keys[k]);
             char want_key[80], want_sel[80];
             snprintf(want_key, sizeof(want_key), "ui: key=%s state=%s sel=%d entered=0",
-                     ch_event_name(keys[k]), from ? "HOME_POKEMCP" : "HOME_FACE", from);
-            snprintf(want_sel, sizeof(want_sel), "ui: select from=%d to=%d", from, 1 - from);
+                     ch_event_name(keys[k]), home_name(from), from);
+            snprintf(want_sel, sizeof(want_sel), "ui: select from=%d to=%d", from, to);
             expect_log(0, want_key, "select key line");
             expect_log(1, want_sel, "select line");
             expect(s_ctx.state == CH_ST_HOME_ANIM && s_ctx.sel == (uint8_t)from,
                    "select enters HOME_ANIM, sel unchanged until commit");
             expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == from &&
-                   s_out.render.to == 1 - from && s_out.render.e == 45 &&
+                   s_out.render.to == to && s_out.render.e == 45 &&
                    s_out.render.partial && s_out.render.t_ms == 0,
                    "select tick renders e=45 (partial, t=0)");
             run_anim(&now);
-            expect(s_ctx.state == (from ? CH_ST_HOME_FACE : CH_ST_HOME_POKEMCP),
-                   "commit lands on target state");
-            expect(s_ctx.sel == (uint8_t)(1 - from), "commit flips sel");
+            expect(s_ctx.state == home_st(to), "commit lands on target state");
+            expect(s_ctx.sel == (uint8_t)to, "commit flips sel");
             expect(count_log("ui: select") == 1, "exactly one select");
             expect(count_log("ui: commit") == 1, "exactly one commit");
-            expect(s_saves == 1 && s_save_val == (uint8_t)(1 - from), "one NVS write");
+            expect(s_saves == 1 && s_save_val == (uint8_t)to, "one NVS write");
             /* no further change without keys */
             for (int i = 0; i < 10; i++) {
                 now += T;
                 tick(now, NULL, 0);
             }
-            expect(s_ctx.state == (from ? CH_ST_HOME_FACE : CH_ST_HOME_POKEMCP) &&
-                   s_ctx.sel == (uint8_t)(1 - from), "stable without keys");
+            expect(s_ctx.state == home_st(to) && s_ctx.sel == (uint8_t)to,
+                   "stable without keys");
             expect(count_log("ui: commit") == 1, "no extra commit");
         }
     }
@@ -328,7 +342,7 @@ static void test_anim_dropped(void)
     now += T;
     tick1(now, CH_EV_DOWN);
     expect_log(11, "ui: key=DOWN state=HOME_POKEMCP sel=1 entered=0", "post-commit key line");
-    expect_log(12, "ui: select from=1 to=0", "post-commit select");
+    expect_log(12, "ui: select from=1 to=2", "post-commit select");
     expect(s_ctx.state == CH_ST_HOME_ANIM, "post-commit key starts new anim");
 
     /* queue overflow: 17 keys in one tick -> 16 pairs + one (queue) line */
@@ -497,7 +511,7 @@ static void test_nvs(void)
     run_anim(&now);
     expect(s_saves == 1, "0->1 writes");
     now += T;
-    tick1(now, CH_EV_DOWN);                  /* 1 -> 0 writes */
+    tick1(now, CH_EV_UP);                    /* 1 -> 0 writes (UP = previous) */
     run_anim(&now);
     expect(s_saves == 2, "1->0 writes");
     /* force same: saved=0, go 0->1 (write), then simulate failure path */
@@ -505,7 +519,7 @@ static void test_nvs(void)
     boot(CH_RESTORE_OK, 1, 0);               /* saved = 1 */
     s_save_ok = false;
     now = T;
-    tick1(now, CH_EV_DOWN);                  /* 1 -> 0, write fails */
+    tick1(now, CH_EV_UP);                    /* 1 -> 0, write fails */
     run_anim(&now);
     expect(s_saves == 1, "failed write attempted once");
     expect(find_log("ui: commit sel=0 save=failed dur_ms=200", 0) >= 0, "save=failed");
@@ -518,7 +532,7 @@ static void test_nvs(void)
     expect(s_saves == 1, "commit to saved value does not write");
     expect(find_log("ui: commit sel=1 save=same", 0) >= 0, "save=same");
     now += T;
-    tick1(now, CH_EV_DOWN);                  /* 1 -> 0: differs -> retry write */
+    tick1(now, CH_EV_UP);                    /* 1 -> 0: differs -> retry write */
     run_anim(&now);
     expect(s_saves == 2 && s_save_val == 0, "next differing commit retries");
     expect(find_log("ui: commit sel=0 save=ok", 0) >= 0, "retry save=ok");
@@ -724,6 +738,211 @@ static void test_measure_flags(void)
            "measure: steady ticks request no measured HOME frame (battery redraw)");
 }
 
+
+/* ---------------- WIFISET-V1: WiFi Setting card integration ------------ */
+
+static wf_ctx_t s_wf;
+static uint32_t s_wf_rng = 0x5eed1234u;
+
+static void t_wf_rng(void *user, uint8_t *out, size_t n)
+{
+    (void)user;
+    for (size_t i = 0; i < n; i++) {
+        s_wf_rng ^= s_wf_rng << 13;
+        s_wf_rng ^= s_wf_rng >> 17;
+        s_wf_rng ^= s_wf_rng << 5;
+        out[i] = (uint8_t)(s_wf_rng >> 24);
+    }
+}
+
+static void wf_setup(bool has_creds)
+{
+    wf_io_t wio = { t_log, NULL, t_wf_rng, NULL };
+    wf_init(&s_wf, &wio);
+    wf_set_ap_ssid(&s_wf, "AIPassport-1A2B");
+    wf_boot_load(&s_wf, has_creds, has_creds ? "test-ssid" : NULL,
+                 has_creds ? 9 : 0);
+    s_ctx.wf = &s_wf;
+}
+
+static void test_wifi_card_entry(void)
+{
+    /* boot restores sel=2 -> HOME_WIFISET (no AP on boot, WIFISET-V1 §5.4) */
+    make_ctx();
+    wf_setup(false);
+    s_nlogs = 0;
+    boot(CH_RESTORE_OK, 2, 0);
+    expect_log(0, "ui: restored sel=2 (reason=ok)", "boot sel=2 restore");
+    expect(s_ctx.state == CH_ST_HOME_WIFISET && s_ctx.sel == 2, "boot sel=2 state");
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 2 &&
+           s_out.render.to == 2 && s_out.render.measure, "boot sel=2 frame");
+    expect(s_wf.state == WF_ST_NONE, "boot does not open the WiFi AP");
+    expect(s_saves == 0, "boot never writes NVS");
+
+    /* OK on sel=2 opens CARD_WIFI: has=0 -> WF_AP + wf_enter (QR scene) */
+    s_nlogs = 0;
+    uint32_t now = T;
+    tick1(now, CH_EV_OK);
+    expect_log(0, "ui: key=OK state=HOME_WIFISET sel=2 entered=0", "open wifi key");
+    expect_log(1, "ui: open card=wifi sel=2", "ui: open card=wifi sel=2");
+    expect(s_out.wifi_enter, "out.wifi_enter set on the opening tick");
+    expect(s_ctx.state == CH_ST_CARD_WIFI && s_ctx.entered == 1, "CARD_WIFI state");
+    expect(s_wf.state == WF_ST_AP && s_wf.scene == WF_SCENE_QR, "wf enter -> WF_AP/ws_qr");
+    expect((wf_take_acts(&s_wf) & WF_ACT_AP_START) != 0, "AP start act requested");
+    expect(s_saves == 0, "opening the card never writes NVS");
+
+    /* device starts the AP: wf: ap start logged by the SM */
+    wf_ap_started(&s_wf, now + 40, 1);
+    expect(find_log("wf: ap start ssid_len=15 pw_len=8 ch=1 pw_h=", 0) >= 0,
+           "wf: ap start line");
+
+    /* short keys in WF_AP are no-ops with the wf: key ignored line */
+    s_nlogs = 0;
+    now += T;
+    tick1(now, CH_EV_UP);
+    expect_log(0, "ui: key=UP state=CARD_WIFI sel=2 entered=1", "wf key line");
+    expect_log(1, "wf: key ignored state=WF_AP key=up", "wf key ignored up");
+    expect(s_ctx.state == CH_ST_CARD_WIFI && s_wf.state == WF_ST_AP,
+           "UP does not leave the card");
+    now += T;
+    tick1(now, CH_EV_OK);
+    expect(find_log("wf: key ignored state=WF_AP key=ok", 0) >= 0,
+           "OK ignored in WF_AP");
+    expect(count_log("ui: select") == 0, "no card switching while provisioning");
+
+    /* LONG_OK leaves the card: ui: back -> wf: ap stop -> wf: radio off */
+    s_nlogs = 0;
+    now += T;
+    tick1(now, CH_EV_LONG_OK);
+    expect_log(0, "ui: key=LONG_OK state=CARD_WIFI sel=2 entered=1", "back key line");
+    expect_log(1, "ui: back from=wifi sel=2", "ui: back from=wifi sel=2");
+    expect_log(2, "wf: ap stop", "leave logs ap stop (AP was on)");
+    expect_log(3, "wf: radio off", "leave logs radio off");
+    expect(s_ctx.state == CH_ST_HOME_WIFISET && s_ctx.sel == 2 && s_ctx.entered == 0,
+           "back lands on HOME_WIFISET");
+    expect(s_out.render.kind == CH_RENDER_HOME && s_out.render.from == 2 &&
+           s_out.render.to == 2 && !s_out.render.measure, "back repaint sel=2");
+    expect((wf_take_acts(&s_wf) & WF_ACT_RADIO_OFF) != 0, "radio off act");
+    expect(s_wf.state == WF_ST_NONE, "wf state none after leave");
+
+    /* has=1: OK opens directly to WF_DONE, no AP start act, no ap start line */
+    make_ctx();
+    wf_setup(true);
+    s_nlogs = 0;
+    boot(CH_RESTORE_OK, 2, 0);
+    s_nlogs = 0;
+    now = T;
+    tick1(now, CH_EV_OK);
+    expect_log(0, "ui: key=OK state=HOME_WIFISET sel=2 entered=0", "open wifi key");
+    expect_log(1, "ui: open card=wifi sel=2", "open card=wifi");
+    expect(s_out.wifi_enter && s_ctx.state == CH_ST_CARD_WIFI, "CARD_WIFI has=1");
+    expect(s_wf.state == WF_ST_DONE && s_wf.scene == WF_SCENE_DONE,
+           "has=1 -> WF_DONE");
+    expect(wf_take_acts(&s_wf) == 0, "no AP start when NVS has credentials");
+    expect(count_log("wf: ap start") == 0, "no wf: ap start line (has=1)");
+}
+
+static void test_wifi_card_power(void)
+{
+    make_ctx();
+    wf_setup(false);
+    boot(CH_RESTORE_OK, 2, 0);
+    uint32_t now = T;
+    tick1(now, CH_EV_OK);                    /* open -> WF_AP */
+    wf_ap_started(&s_wf, now, 1);
+    (void)wf_take_acts(&s_wf);
+    (void)wf_take_dirty(&s_wf);
+    s_nlogs = 0;
+    /* 60 s and 180 s idle in WF_AP: no DIM, no OFF (AC-11) */
+    for (uint32_t t = now; t < now + 181000u; t += 1000u) {
+        tick(t, NULL, 0);
+    }
+    expect(count_log("ui: power=") == 0, "no DIM/OFF during WF_AP");
+    expect(s_ctx.power == CH_PWR_ON, "power stays ON during WF_AP");
+
+    /* WF_WAIT / WF_JOIN also suppress */
+    wf_client_connected(&s_wf, 1);
+    expect(s_wf.state == WF_ST_WAIT, "WF_WAIT");
+    tick(now + 182000u, NULL, 0);
+    expect(s_ctx.power == CH_PWR_ON, "suppressed in WF_WAIT");
+    expect(count_log("ui: power=") == 0, "still no power log");
+
+    /* 300 s window expires while idle: ws_timeout, then normal DIM timing */
+    uint32_t t_out = now + 300000u;
+    tick(t_out, NULL, 0);
+    expect(s_wf.state == WF_ST_TIMEOUT, "AP window -> WF_TIMEOUT");
+    expect(s_wf.scene == WF_SCENE_TIMEOUT, "scene ws_timeout");
+    expect(s_ctx.power == CH_PWR_ON, "no immediate DIM at the timeout tick");
+    expect(count_log("ui: power=") == 0, "idle restarted when the AP closed");
+    /* 60 s after the AP closed -> DIM; 180 s -> OFF */
+    tick(t_out + 60000u, NULL, 0);
+    expect(count_log("ui: power=dim") == 1, "DIM 60 s after AP off");
+    tick(t_out + 180000u, NULL, 0);
+    expect(count_log("ui: power=off") == 1, "OFF 180 s after AP off");
+
+    /* wake from OFF returns to HOME_WIFISET and tears the card down */
+    s_nlogs = 0;
+    tick1(t_out + 180050u, CH_EV_OK);
+    expect(find_log("ui: wake sel=2", 0) >= 0, "wake logs sel=2");
+    expect(find_log("wf: radio off", 0) >= 0, "wake tears the card down");
+    expect(count_log("wf: ap stop") == 0, "AP already off: no ap stop on wake");
+    expect(s_ctx.state == CH_ST_HOME_WIFISET && s_ctx.power == CH_PWR_ON,
+           "wake -> HOME_WIFISET");
+    expect(wf_take_acts(&s_wf) & WF_ACT_RADIO_OFF, "radio off act on wake");
+}
+
+static void test_wifi_card_flow_keys(void)
+{
+    /* drive WF_AP -> WF_WAIT -> WF_JOIN -> WF_OK via the wf events, then
+     * check the card key matrix for OK (skip) / DONE (reset) */
+    make_ctx();
+    wf_setup(false);
+    boot(CH_RESTORE_OK, 2, 0);
+    uint32_t now = T;
+    tick1(now, CH_EV_OK);
+    wf_ap_started(&s_wf, now, 1);
+    wf_log_route(&s_wf, "/", 200);
+    wf_log_route(&s_wf, "/wifi", 200);
+    wf_log_form_post(&s_wf, 9, 12);
+    wf_form_post(&s_wf, "test-ssid", 9, "testpass1234", 12);
+    wf_sta_connect(&s_wf, now + 500);
+    (void)wf_take_acts(&s_wf);
+    expect(wf_sta_ok(&s_wf, "192.168.1.23", now + 900) == WF_SCENE_OK, "wf sta ok");
+    (void)wf_take_dirty(&s_wf);
+    s_nlogs = 0;
+    /* WF_OK: UP is a no-op, OK skips the countdown (no ap restart) */
+    now += 1000;
+    tick1(now, CH_EV_UP);
+    expect_log(0, "ui: key=UP state=CARD_WIFI sel=2 entered=1", "wf ok key UP");
+    expect_log(1, "wf: key ignored state=WF_OK key=up", "WF_OK UP ignored");
+    expect(s_wf.state == WF_ST_OK, "still WF_OK");
+    now += 50;
+    s_nlogs = 0;
+    tick1(now, CH_EV_OK);
+    expect_log(0, "ui: key=OK state=CARD_WIFI sel=2 entered=1", "wf ok key OK");
+    expect_log(1, "wf: ok skip", "OK in WF_OK = wf: ok skip");
+    expect(s_wf.state == WF_ST_DONE && s_wf.scene == WF_SCENE_DONE, "-> WF_DONE");
+    expect(wf_take_acts(&s_wf) == 0, "ok skip never starts an AP");
+    expect(count_log("wf: ap restart") == 0, "ok skip is not a restart");
+    /* next OK (WF_DONE) restarts the AP: reason=reset */
+    now += 50;
+    tick1(now, CH_EV_OK);
+    expect(find_log("wf: ap restart reason=reset", 0) >= 0, "DONE OK -> reset");
+    expect(s_wf.state == WF_ST_AP && s_wf.scene == WF_SCENE_QR, "-> WF_AP/ws_qr");
+    expect((wf_take_acts(&s_wf) & WF_ACT_AP_START) != 0, "AP start act (reset)");
+    /* and the timeout tick no-ops in HOME: wf timers only in CARD_WIFI */
+    wf_ap_started(&s_wf, now + 60, 1);
+    now += 100;
+    tick1(now, CH_EV_LONG_OK);
+    expect(s_ctx.state == CH_ST_HOME_WIFISET, "back home");
+    s_nlogs = 0;
+    for (uint32_t t = now; t < now + 400000u; t += 5000u) {
+        tick(t, NULL, 0);
+    }
+    expect(count_log("wf: ap timeout") == 0, "no wf timers outside CARD_WIFI");
+    expect(count_log("wf: ") == 0, "no wf log outside the card");
+}
+
 int main(void)
 {
     test_classify();
@@ -738,10 +957,13 @@ int main(void)
     test_power();
     test_burst();
     test_measure_flags();
+    test_wifi_card_entry();
+    test_wifi_card_power();
+    test_wifi_card_flow_keys();
     if (s_fails != 0) {
         printf("FAILED %d\n", s_fails);
         return 1;
     }
-    printf("PASS test_cardhome_sm (gesture matrix, anim window, HAPPY, NVS, power)\n");
+    printf("PASS test_cardhome_sm (gesture matrix, anim window, HAPPY, NVS, power, WiFi card)\n");
     return 0;
 }

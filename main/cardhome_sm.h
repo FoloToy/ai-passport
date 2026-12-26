@@ -31,6 +31,8 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "wifi_sm.h"      /* WF_* sub-state machine of the WiFi Setting card */
+
 #define CH_T_DIM_MS     60000u   /* idle -> DIM (AC-17)                  */
 #define CH_T_OFF_MS     180000u  /* idle -> OFF (AC-17)                  */
 #define CH_T_HAPPY_MS   900u     /* Face page HAPPY burst (AC-11)        */
@@ -50,9 +52,11 @@ typedef enum {
 typedef enum {
     CH_ST_HOME_FACE = 0,
     CH_ST_HOME_POKEMCP,
+    CH_ST_HOME_WIFISET,
     CH_ST_HOME_ANIM,
     CH_ST_CARD_FACE,
-    CH_ST_CARD_POKEMCP
+    CH_ST_CARD_POKEMCP,
+    CH_ST_CARD_WIFI
 } ch_state_t;
 
 typedef enum {
@@ -113,7 +117,11 @@ typedef struct {
 typedef struct {
     ch_io_t io;
     ch_state_t state;
-    uint8_t sel;             /* 0 Face, 1 PokeMCP                       */
+    uint8_t sel;             /* 0 Face, 1 PokeMCP, 2 WiFi Setting       */
+    /* WIFISET-V1: WiFi Setting card sub-state machine (owned by main.c /
+     * the host test; NULL in tests that never open the card). */
+    wf_ctx_t *wf;
+    bool wf_was_suppressed;  /* idle reset when AP/WAIT/JOIN suppression ends */
     uint8_t entered;         /* 0 home, 1 card page                     */
     ch_power_t power;
     uint32_t idle_ms;
@@ -139,6 +147,9 @@ typedef struct {
     ch_render_t render;
     bool power_set;
     ch_power_t power;
+    /* WIFISET-V1: set on the tick that opens the WiFi Setting card (OK on
+     * HOME sel=2) so the runtime does ble_stop + the heap pre sample. */
+    bool wifi_enter;
 } ch_out_t;
 
 const char *ch_state_name(ch_state_t st);

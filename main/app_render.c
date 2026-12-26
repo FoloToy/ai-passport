@@ -21,6 +21,7 @@
 
 #include "font_ui.h"
 #include "render_port.h"
+#include "wifi_qr.h"
 
 #include "esp_log.h"
 #include <stdio.h>
@@ -475,31 +476,36 @@ int16_t home_anim_d(int e_ms)
 void home_layout(int from, int to, int e_ms, home_layout_t *out)
 {
     int d = home_anim_d(e_ms);
-    int h_face;
+    int h[V1_CARD_N] = { V1_H_COL, V1_H_COL, V1_H_COL };
     if (from == to) {
-        h_face = (to == V1_CARD_FACE) ? V1_H_EXP : V1_H_COL;
-    } else if (to == V1_CARD_POKEMCP) {          /* forward: Face collapses   */
-        h_face = V1_H_EXP - d;
-    } else {                                     /* reverse: Face expands     */
-        h_face = V1_H_COL + d;
+        h[to] = V1_H_EXP;
+    } else {                                 /* WIFISET-V1 §4.1 general form */
+        h[to]   = V1_H_COL + d;
+        h[from] = V1_H_EXP - d;
     }
-    int h_poke = V1_STACK_H - h_face;
-    int other = (to == V1_CARD_FACE) ? V1_CARD_POKEMCP : V1_CARD_FACE;
-
+    for (int i = 0; i < V1_CARD_N; i++) {
+        out->card[i].x = V1_CARD_X;
+        out->card[i].w = V1_CARD_W;
+        out->card[i].h = (int16_t)h[i];
+    }
+    out->card[0].y = V1_STACK_Y;
+    out->card[1].y = (int16_t)(out->card[0].y + out->card[0].h + V1_CARD_GAP);
+    out->card[2].y = (int16_t)(out->card[1].y + out->card[1].h + V1_CARD_GAP);
     out->target = (int8_t)to;
-    out->card[V1_CARD_FACE] = (home_rect_t){ V1_CARD_X, V1_STACK_Y, V1_CARD_W,
-                                           (int16_t)h_face };
-    out->card[V1_CARD_POKEMCP] = (home_rect_t){ V1_CARD_X,
-                                              (int16_t)(V1_STACK_Y + h_face + V1_CARD_GAP),
-                                              V1_CARD_W, (int16_t)h_poke };
     const home_rect_t *t = &out->card[to];
-    const home_rect_t *o = &out->card[other];
     out->pill = (home_rect_t){ V1_RAIL_X,
-                             (int16_t)(t->y + t->h / 2 - V1_PILL_H / 2),
-                             V1_RAIL_W, V1_PILL_H };
-    out->dot = (home_rect_t){ V1_RAIL_X,
-                            (int16_t)(o->y + o->h / 2 - V1_DOT / 2),
-                            V1_RAIL_W, V1_DOT };
+                               (int16_t)(t->y + t->h / 2 - V1_PILL_H / 2),
+                               V1_RAIL_W, V1_PILL_H };
+    int k = 0;
+    for (int i = 0; i < V1_CARD_N; i++) {
+        if (i == to) {
+            continue;
+        }
+        out->dot[k++] = (home_rect_t){ V1_RAIL_X,
+                                       (int16_t)(out->card[i].y +
+                                                 out->card[i].h / 2 - V1_DOT / 2),
+                                       V1_RAIL_W, V1_DOT };
+    }
 }
 
 /* ------------------------------ scene parts ------------------------------ */
@@ -531,10 +537,12 @@ static void draw_footer(const char *s)
 
 static void draw_card(const home_rect_t *r, int id)
 {
-    uint16_t fill = (id == V1_CARD_FACE) ? V1_COL_FACE : V1_COL_POKE;
+    static const uint16_t fills[V1_CARD_N] = { V1_COL_FACE, V1_COL_POKE,
+                                               V1_COL_SAGE };
+    static const char *titles[V1_CARD_N] = { "Face", "PokeMCP", "WiFi Setting" };
+    static const char *subs[V1_CARD_N] = { "夥伴", "冒險", "QR 連線" };
+    uint16_t fill = fills[id];
     uint16_t tcol = (id == V1_CARD_FACE) ? V1_COL_TILE : V1_COL_INK;
-    const char *title = (id == V1_CARD_FACE) ? "Face" : "PokeMCP";
-    const char *sub = (id == V1_CARD_FACE) ? "夥伴" : "冒險";
 
     fill_rr(r->x, r->y, r->w, r->h, V1_CARD_R, fill);
     int16_t tx = (int16_t)(V1_CARD_X + V1_TILE_DX);
@@ -544,12 +552,14 @@ static void draw_card(const home_rect_t *r, int id)
     if (id == V1_CARD_FACE) {
         icon_face(cx, cy, V1_COL_INK);
     } else {
+        /* PokeMCP and WiFi Setting share the generic tile glyph, exactly as
+         * the host render prototype of the WIFISET-V1 §11 evidence did. */
         icon_handheld(cx, cy, 24, V1_COL_INK);
     }
     int16_t right = (int16_t)(V1_CARD_X + V1_CARD_W - V1_TEXT_RIGHT_PAD);
-    text_draw(right, (int16_t)(r->y + V1_TITLE_DY), title, tcol, ANCHOR_RT, fill);
+    text_draw(right, (int16_t)(r->y + V1_TITLE_DY), titles[id], tcol, ANCHOR_RT, fill);
     if (r->h >= V1_SUB_DY + TEXT_CELL_H) {
-        text_draw(right, (int16_t)(r->y + V1_SUB_DY), sub, tcol, ANCHOR_RT, fill);
+        text_draw(right, (int16_t)(r->y + V1_SUB_DY), subs[id], tcol, ANCHOR_RT, fill);
     }
     if (r->h >= V1_HINT_DY + TEXT_CELL_H) {
         text_draw(right, (int16_t)(r->y + V1_HINT_DY), "OK 開始", tcol, ANCHOR_RT, fill);
@@ -562,10 +572,14 @@ static void home_paint(const home_layout_t *L, uint8_t battery_pct)
 {
     fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
     draw_status_bar(battery_pct);
-    draw_card(&L->card[V1_CARD_FACE], V1_CARD_FACE);
-    draw_card(&L->card[V1_CARD_POKEMCP], V1_CARD_POKEMCP);
+    for (int i = 0; i < V1_CARD_N; i++) {
+        draw_card(&L->card[i], i);
+    }
     fill_rr(L->pill.x, L->pill.y, L->pill.w, L->pill.h, 4, V1_COL_ACCENT);
-    fill_rr(L->dot.x, L->dot.y, L->dot.w, L->dot.h, 4, V1_COL_SAGE);
+    for (int i = 0; i < V1_CARD_N - 1; i++) {
+        fill_rr(L->dot[i].x, L->dot[i].y, L->dot[i].w, L->dot[i].h, 4,
+                V1_COL_SAGE);
+    }
     draw_footer("UP/DOWN 切換  OK 確認");
 }
 
@@ -607,7 +621,7 @@ static void dirty_mark_rows(int16_t y, int16_t h)
  * text rows, rail pill, rail dot). Superset of the pixels that can move. */
 static void dirty_mark_layout(const home_layout_t *L)
 {
-    for (int c = 0; c < 2; c++) {
+    for (int c = 0; c < V1_CARD_N; c++) {
         const home_rect_t *r = &L->card[c];
         dirty_mark_rows(r->y, r->h);
         dirty_mark_rows((int16_t)(r->y + V1_TILE_DY), V1_TILE);
@@ -620,7 +634,9 @@ static void dirty_mark_layout(const home_layout_t *L)
         }
     }
     dirty_mark_rows(L->pill.y, L->pill.h);
-    dirty_mark_rows(L->dot.y, L->dot.h);
+    for (int i = 0; i < V1_CARD_N - 1; i++) {
+        dirty_mark_rows(L->dot[i].y, L->dot[i].h);
+    }
 }
 
 void render_home_partial(int from, int to, int e_ms, uint8_t battery_pct)
@@ -692,4 +708,267 @@ void render_pokemcp_card(void)
     text_draw(SCREEN_W / 2, 170, "PokeMCP", V1_COL_INK, ANCHOR_MT, V1_COL_POKE);
     text_draw(SCREEN_W / 2, 198, "準備中", V1_COL_INK, ANCHOR_MT, V1_COL_POKE);
     draw_footer("長按 OK 返回");
+}
+
+/* ====================== WIFISET-V1 scenes (v0.5.3) ======================= */
+
+/* DESIGN §3.2-3.6 rows (16 px text cells) */
+#define WS_TITLE_Y       10   /* band 8..30   */
+#define WS_HINT_Y       232   /* band 232..248 */
+#define WS_PASS_Y       254   /* band 254..270 */
+#define WS_SSID_Y       272   /* band 272..288 */
+#define WS_JOIN_TITLE_Y 132   /* centred block */
+#define WS_JOIN_SSID_Y  160
+#define WS_JOIN_DOT_Y   202
+#define WS_OK_TITLE_Y    48   /* band 48..64   */
+#define WS_OK_SSID_Y     96   /* band 96..112  */
+#define WS_OK_IP_Y      128   /* band 128..144 */
+#define WS_OK_HINT_Y    180   /* band 180..196 */
+
+int16_t render_text_width(const char *s)
+{
+    return font_ui_text_width(s);
+}
+
+static size_t utf8_step(const char *p)
+{
+    unsigned char b = (unsigned char)*p;
+    if (b < 0x80u) {
+        return 1;
+    }
+    if ((b >> 5) == 0x6u) {
+        return 2;
+    }
+    if ((b >> 4) == 0xEu) {
+        return 3;
+    }
+    if ((b >> 3) == 0x1Eu) {
+        return 4;
+    }
+    return 1;
+}
+
+size_t wifi_fit_text(const char *in, char *out, size_t cap, int16_t max_px)
+{
+    if (out == NULL || cap == 0) {
+        return 0;
+    }
+    if (in == NULL) {
+        out[0] = '\0';
+        return 0;
+    }
+    size_t n = strlen(in);
+    if (font_ui_text_width(in) <= max_px) {
+        size_t cp = (n < cap) ? n : cap - 1;
+        memcpy(out, in, cp);
+        out[cp] = '\0';
+        return cp;
+    }
+    static const char ELL[] = "\xE2\x80\xA6";   /* U+2026 */
+    const size_t ell = sizeof(ELL) - 1;          /* 3 bytes */
+    if (cap <= ell) {
+        out[0] = '\0';
+        return 0;
+    }
+    char tmp[96];
+    size_t best = 0;
+    size_t cut = 0;
+    while (in[cut] != '\0') {
+        cut += utf8_step(in + cut);
+        if (cut + ell + 1 > sizeof tmp || cut + ell + 1 > cap) {
+            break;
+        }
+        memcpy(tmp, in, cut);
+        memcpy(tmp + cut, ELL, ell + 1);
+        if ((int16_t)font_ui_text_width(tmp) <= max_px) {
+            best = cut;
+        } else {
+            break;
+        }
+    }
+    if (best == 0) {
+        out[0] = '\0';
+        return 0;
+    }
+    memcpy(out, in, best);
+    memcpy(out + best, ELL, ell + 1);
+    return best + ell;
+}
+
+/* centred text line on the black WiFi-setting background */
+static void wifi_text(int16_t y, const char *s, uint16_t col)
+{
+    text_draw(SCREEN_W / 2, y, s, col, ANCHOR_MT, V1_COL_BG);
+}
+
+/* QR symbol: white box [28,213)x[40,225) (185x185) + 29x29 modules at
+ * s = 5 px from (48,60).  Band-composed in 24 draws of 8 rows (rows 40..224);
+ * never materialised as a 185x185 RGB565 block (68,450 B) - SPEC §5. */
+static void wifi_qr_paint(const wifi_qr_t *qr)
+{
+    const uint16_t wbg = wire_of(V1_COL_BG);
+    const uint16_t wwhite = wire_of(V1_COL_FACE);   /* 0xEF19 white */
+    const uint16_t wblack = wire_of(V1_COL_BG);     /* 0x0000 black */
+    for (int16_t by = WIFI_QR_BOX_Y; by < WIFI_QR_BOX_Y + WIFI_QR_BOX_PX;
+         by = (int16_t)(by + BAND_ROWS)) {
+        for (int16_t r = 0; r < BAND_ROWS; r++) {
+            int16_t row = (int16_t)(by + r);
+            uint16_t *line = &s_band[r * SCREEN_W];
+            for (int16_t x = 0; x < SCREEN_W; x++) {
+                line[x] = wbg;
+            }
+            if (row < WIFI_QR_BOX_Y || row >= WIFI_QR_BOX_Y + WIFI_QR_BOX_PX) {
+                continue;
+            }
+            for (int16_t x = WIFI_QR_BOX_X; x < WIFI_QR_BOX_X + WIFI_QR_BOX_PX; x++) {
+                line[x] = wwhite;
+            }
+            if (row < WIFI_QR_SYM_Y || row >= WIFI_QR_SYM_Y + WIFI_QR_SYMBOL_PX) {
+                continue;
+            }
+            int my = (row - WIFI_QR_SYM_Y) / WIFI_QR_MODULE_PX;
+            for (int mx = 0; mx < WIFI_QR_SIZE; mx++) {
+                if (!wifi_qr_module(qr, mx, my)) {
+                    continue;
+                }
+                int16_t x0 = (int16_t)(WIFI_QR_SYM_X + mx * WIFI_QR_MODULE_PX);
+                for (int16_t dx = 0; dx < WIFI_QR_MODULE_PX; dx++) {
+                    line[x0 + dx] = wblack;
+                }
+            }
+        }
+        if (!s_port->draw(s_port->ctx, 0, by, SCREEN_W,
+                          (int16_t)(by + BAND_ROWS), s_band)) {
+            s_draw_err++;
+            ESP_LOGE(TAG, "wifi qr band y=%d draw failed (%lu total)",
+                     (int)by, (unsigned long)s_draw_err);
+            continue;
+        }
+        if (!s_port->flush_wait(s_port->ctx, 100)) {
+            s_draw_err++;
+        }
+    }
+}
+
+/* Paints the WiFi Setting scene WITHOUT the QR symbol (bg + all text). */
+void render_wifi_text(const wifi_view_t *v)
+{
+    if (s_port == NULL || v == NULL) {
+        return;
+    }
+    s_prev.valid = 0;                  /* the panel no longer shows HOME */
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
+
+    char buf[96];
+    char fit[64];
+    const char *ssid = (v->ssid != NULL) ? v->ssid : "";
+
+    switch (v->scene) {
+    case WIFI_SCENE_QR:
+    case WIFI_SCENE_WAIT: {
+        const char *ap_ssid = (v->ap_ssid != NULL) ? v->ap_ssid : "";
+        const char *ap_pass = (v->ap_pass != NULL) ? v->ap_pass : "";
+        wifi_text(WS_TITLE_Y, "WiFi Setting", V1_COL_INK);
+        wifi_text(WS_HINT_Y, (v->scene == WIFI_SCENE_QR)
+                                 ? "掃描 QR 加入 Wi-Fi"
+                                 : "已連線，請在手機完成設定",
+                  V1_COL_INK);
+        snprintf(buf, sizeof buf, "密碼 %s", ap_pass);
+        wifi_text(WS_PASS_Y, buf, V1_COL_ACCENT);
+        /* SSID line `Wi-Fi <ap-ssid>`; when the full line would exceed the
+         * 240 px screen the bare SSID is printed instead (SPEC §3.2). */
+        snprintf(buf, sizeof buf, "Wi-Fi %s", ap_ssid);
+        if (font_ui_text_width(buf) > SCREEN_W) {
+            snprintf(buf, sizeof buf, "%s", ap_ssid);
+        }
+        wifi_text(WS_SSID_Y, buf, V1_COL_INK);
+        draw_footer("長按 OK 返回");
+        break;
+    }
+    case WIFI_SCENE_JOIN:
+        wifi_text(WS_JOIN_TITLE_Y, "連線中…", V1_COL_INK);
+        wifi_fit_text(ssid, fit, sizeof fit, SCREEN_W - 16);
+        wifi_text(WS_JOIN_SSID_Y, fit, V1_COL_INK);
+        fill_rr((int16_t)(SCREEN_W / 2 - 20), WS_JOIN_DOT_Y, 8, 8, 4,
+                V1_COL_ACCENT);
+        fill_rr((int16_t)(SCREEN_W / 2 - 4), WS_JOIN_DOT_Y, 8, 8, 4,
+                V1_COL_SAGE);
+        fill_rr((int16_t)(SCREEN_W / 2 + 12), WS_JOIN_DOT_Y, 8, 8, 4,
+                V1_COL_SAGE);
+        draw_footer("長按 OK 返回");
+        break;
+    case WIFI_SCENE_OK:
+    case WIFI_SCENE_DONE:
+        wifi_text(WS_OK_TITLE_Y, "已連線", V1_COL_SAGE);
+        wifi_fit_text(ssid, fit, sizeof fit, SCREEN_W - 16);
+        wifi_text(WS_OK_SSID_Y, fit, V1_COL_INK);
+        snprintf(buf, sizeof buf, "IP %s",
+                 (v->ip != NULL && v->ip[0] != '\0') ? v->ip : "--");
+        wifi_text(WS_OK_IP_Y, buf, V1_COL_ACCENT);
+        if (v->scene == WIFI_SCENE_DONE) {
+            wifi_text(WS_OK_HINT_Y, "OK 重新設定", V1_COL_INK);
+        }
+        draw_footer("長按 OK 返回");
+        break;
+    case WIFI_SCENE_FAIL_PASS:
+    case WIFI_SCENE_FAIL_NOTFOUND:
+    case WIFI_SCENE_FAIL_OTHER:
+    case WIFI_SCENE_TIMEOUT: {
+        const char *big = "連線失敗";
+        const char *small = NULL;
+        if (v->scene == WIFI_SCENE_FAIL_PASS) {
+            big = "無法連線";
+            small = "密碼錯誤？";
+        } else if (v->scene == WIFI_SCENE_FAIL_NOTFOUND) {
+            big = "找不到此 Wi-Fi";
+            small = "請用 2.4 GHz";
+        } else if (v->scene == WIFI_SCENE_TIMEOUT) {
+            big = "逾時";
+            small = "按 OK 重試";
+        }
+        wifi_text(WS_OK_TITLE_Y, big, V1_COL_INK);
+        if (small != NULL) {
+            wifi_text(WS_OK_SSID_Y, small, V1_COL_INK);
+        }
+        wifi_text(WS_OK_HINT_Y, "OK 重試", V1_COL_ACCENT);
+        draw_footer("長按 OK 返回");
+        break;
+    }
+    case WIFI_SCENE_NONE:
+    default:
+        break;
+    }
+}
+
+/* Paints ONLY the QR symbol box: white 185x185 patch [28,213)x[40,225) and
+ * the 29x29 modules (s=5) from (48,60) in 24 band-compose draws of 8 rows.
+ * The device times exactly this call for `wf: qr draw ms=` (SPEC §4.5:
+ * "QR 繪完（24 band compose 完成）"). */
+void render_wifi_qr(const char *ap_ssid, const char *ap_pass)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    char payload[64];
+    wifi_qr_t qr;
+    if (ap_ssid == NULL || ap_pass == NULL) {
+        return;
+    }
+    if (wifi_qr_payload(ap_ssid, ap_pass, payload, sizeof payload) <= 0) {
+        return;
+    }
+    if (!wifi_qr_encode(payload, &qr)) {
+        return;
+    }
+    wifi_qr_paint(&qr);
+}
+
+/* Full scene = text part then (for ws_qr / ws_wait) the QR last. */
+void render_wifi(const wifi_view_t *v)
+{
+    render_wifi_text(v);
+    if (v != NULL && (v->scene == WIFI_SCENE_QR ||
+                      v->scene == WIFI_SCENE_WAIT)) {
+        render_wifi_qr(v->ap_ssid, v->ap_pass);
+    }
 }

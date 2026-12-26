@@ -11,9 +11,11 @@ const char *ch_state_name(ch_state_t st)
     switch (st) {
     case CH_ST_HOME_FACE:    return "HOME_FACE";
     case CH_ST_HOME_POKEMCP: return "HOME_POKEMCP";
+    case CH_ST_HOME_WIFISET: return "HOME_WIFISET";
     case CH_ST_HOME_ANIM:    return "HOME_ANIM";
     case CH_ST_CARD_FACE:    return "CARD_FACE";
     case CH_ST_CARD_POKEMCP: return "CARD_POKEMCP";
+    case CH_ST_CARD_WIFI:    return "CARD_WIFI";
     default:                 return "?";
     }
 }
@@ -71,6 +73,23 @@ static void render_home_req(ch_out_t *out, int from, int to, int e,
     out->render.t_ms = 0;
 }
 
+/* WIFISET-V1 §4.1: card registry 0 Face / 1 PokeMCP / 2 WiFi Setting. */
+static ch_state_t home_state(uint8_t sel)
+{
+    if (sel == 1u) {
+        return CH_ST_HOME_POKEMCP;
+    }
+    if (sel == 2u) {
+        return CH_ST_HOME_WIFISET;
+    }
+    return CH_ST_HOME_FACE;
+}
+
+static const char *card_name(uint8_t sel)
+{
+    return (sel == 0u) ? "face" : (sel == 1u) ? "pokemcp" : "wifi";
+}
+
 /* `measure` is true only for the boot first frame and the commit terminal
  * frame (plus the animation frames in ch_tick); wake / back pass false.
  * `partial` is true only for the commit terminal frame here (the animation
@@ -87,6 +106,8 @@ static void power_req(ch_out_t *out, ch_power_t p)
     out->power = p;
 }
 
+#define CH_MAX_SEL 2u
+
 ch_restore_t ch_classify_last_card(ch_nvs_res_t res, size_t len, uint8_t value,
                                    uint8_t *out_sel)
 {
@@ -97,7 +118,7 @@ ch_restore_t ch_classify_last_card(ch_nvs_res_t res, size_t len, uint8_t value,
     case CH_NVS_NOT_FOUND:
         return CH_RESTORE_MISSING;
     case CH_NVS_OK:
-        if (len != 1u || value > 1u) {
+        if (len != 1u || value > CH_MAX_SEL) {
             return CH_RESTORE_GARBAGE;
         }
         if (out_sel != NULL) {
@@ -129,7 +150,7 @@ void ch_boot(ch_ctx_t *c, ch_restore_t reason, uint8_t value, uint32_t now_ms,
 {
     memset(out, 0, sizeof(*out));
     uint8_t sel = 0;
-    if (reason == CH_RESTORE_OK && value <= 1u) {
+    if (reason == CH_RESTORE_OK && value <= CH_MAX_SEL) {
         sel = value;
         c->saved_sel = (int8_t)value;
     } else {
@@ -138,7 +159,8 @@ void ch_boot(ch_ctx_t *c, ch_restore_t reason, uint8_t value, uint32_t now_ms,
     }
     c->sel = sel;
     c->entered = 0;
-    c->state = sel ? CH_ST_HOME_POKEMCP : CH_ST_HOME_FACE;
+    c->state = home_state(sel);
+    c->wf_was_suppressed = false;
     c->power = CH_PWR_ON;
     c->idle_ms = 0;
     c->happy = false;
@@ -164,7 +186,12 @@ static void wake_from_off(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
     key_line(c, ev);
     c->power = CH_PWR_ON;
     power_req(out, CH_PWR_ON);
-    c->state = c->sel ? CH_ST_HOME_POKEMCP : CH_ST_HOME_FACE;
+    if (c->state == CH_ST_CARD_WIFI) {
+        /* WIFISET-V1 §6: OFF wake only returns to HOME_<sel>; tear the
+         * card down like the long-OK leave path (radio off). */
+        wf_leave(c->wf);
+    }
+    c->state = home_state(c->sel);
     c->entered = 0;
     c->happy = false;
     c->happy_left_ms = 0;
@@ -182,7 +209,9 @@ static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out,
     key_line(c, ev);
     if (ev == CH_EV_UP || ev == CH_EV_DOWN) {
         uint8_t from = c->sel;
-        uint8_t to = (uint8_t)(1u - c->sel);
+        /* 3-card wrap: DOWN = next (+1), UP = previous (-1) mod 3 */
+        uint8_t to = (ev == CH_EV_DOWN) ? (uint8_t)((from + 1u) % 3u)
+                                        : (uint8_t)((from + 2u) % 3u);
         ch_log(c, "ui: select from=%u to=%u", (unsigned)from, (unsigned)to);
         c->state = CH_ST_HOME_ANIM;
         c->anim_from = from;
@@ -192,11 +221,22 @@ static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out,
         c->anim_frames = 0;
         c->anim_q_n = 0;
     } else if (ev == CH_EV_OK) {
-        c->state = c->sel ? CH_ST_CARD_POKEMCP : CH_ST_CARD_FACE;
-        c->entered = 1;
-        ch_log(c, "ui: open card=%s sel=%u", c->sel ? "pokemcp" : "face",
+        ch_log(c, "ui: open card=%s sel=%u", card_name(c->sel),
                (unsigned)c->sel);
-        out->render.kind = c->sel ? CH_RENDER_POKEMCP_CARD : CH_RENDER_FACE_CARD;
+        c->entered = 1;
+        if (c->sel == 2u) {
+            /* WIFISET-V1: OK on WiFi Setting opens CARD_WIFI (WF_AP when
+             * NVS wifi has no creds, WF_DONE otherwise). */
+            c->state = CH_ST_CARD_WIFI;
+            out->wifi_enter = true;
+            if (c->wf != NULL) {
+                wf_enter(c->wf, now_ms);
+            }
+            return;
+        }
+        c->state = (c->sel == 1u) ? CH_ST_CARD_POKEMCP : CH_ST_CARD_FACE;
+        out->render.kind = (c->sel == 1u) ? CH_RENDER_POKEMCP_CARD
+                                          : CH_RENDER_FACE_CARD;
     } else {
         ch_log(c, "ui: long_ok in home noop");
     }
@@ -233,6 +273,29 @@ static void handle_card_pokemcp_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
     }
 }
 
+/* WiFi Setting card keys (WIFISET-V1 §4.6): only OK / LONG_OK act; UP and
+ * DOWN are `wf: key ignored` no-ops (no card switching while provisioning). */
+static void handle_card_wifi_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out,
+                                 uint32_t now_ms)
+{
+    key_line(c, ev);
+    if (ev == CH_EV_LONG_OK) {
+        c->state = CH_ST_HOME_WIFISET;
+        c->entered = 0;
+        ch_log(c, "ui: back from=wifi sel=2");
+        wf_leave(c->wf);
+        render_settled(out, 2, false, false);   /* back repaint: not measured */
+        return;
+    }
+    if (c->wf == NULL) {
+        return;
+    }
+    wf_key_t k = (ev == CH_EV_OK) ? WF_KEY_OK
+               : (ev == CH_EV_UP) ? WF_KEY_UP : WF_KEY_DOWN;
+    (void)wf_key(c->wf, k, now_ms);
+    /* the scene change is painted from the wf dirty flag in main.c */
+}
+
 /* Commit tick (AC-09): drain queued keys (FIFO, key + dropped pairs), then
  * flip sel, write NVS only when the value differs, log commit, paint the
  * settled target frame. */
@@ -247,7 +310,7 @@ static void anim_commit(ch_ctx_t *c, ch_out_t *out)
 
     uint8_t to = c->anim_to;
     c->sel = to;
-    c->state = to ? CH_ST_HOME_POKEMCP : CH_ST_HOME_FACE;
+    c->state = home_state(to);
     c->entered = 0;
 
     const char *save = "same";
@@ -302,6 +365,7 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         switch (c->state) {
         case CH_ST_HOME_FACE:
         case CH_ST_HOME_POKEMCP:
+        case CH_ST_HOME_WIFISET:
             handle_home_key(c, ev, out, now_ms);
             break;
         case CH_ST_HOME_ANIM:
@@ -317,6 +381,9 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
             break;
         case CH_ST_CARD_POKEMCP:
             handle_card_pokemcp_key(c, ev, out);
+            break;
+        case CH_ST_CARD_WIFI:
+            handle_card_wifi_key(c, ev, out, now_ms);
             break;
         }
     }
@@ -334,12 +401,33 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         return;                     /* no power timeouts inside the window */
     }
 
+    /* WIFISET-V1: WF_* timers (300 s AP window, 20 s STA guard, 10 s OK
+     * countdown) run on the same 50 ms grid. */
+    if (c->state == CH_ST_CARD_WIFI && c->wf != NULL &&
+        c->power != CH_PWR_OFF) {
+        (void)wf_tick(c->wf, now_ms);
+    }
+
     /* HAPPY expiry -> back to the idle first frame (no log, AC-11) */
     if (c->happy && c->happy_left_ms == 0u) {
         c->happy = false;
         if (c->state == CH_ST_CARD_FACE) {
             out->render.kind = CH_RENDER_FACE_CARD;
         }
+    }
+
+    /* WIFISET-V1 §6 / AC-11: no DIM and no OFF while the AP is open
+     * (WF_AP / WF_WAIT / WF_JOIN).  When the suppression ends (AP closed)
+     * the idle timer restarts, so DIM comes 60 s after the AP is off. */
+    bool wf_suppressed = (c->state == CH_ST_CARD_WIFI) &&
+                         wf_power_suppressed(c->wf);
+    if (wf_suppressed) {
+        c->wf_was_suppressed = true;
+        return;                         /* skip the idle power layer */
+    }
+    if (c->wf_was_suppressed) {
+        c->wf_was_suppressed = false;
+        c->idle_ms = 0;
     }
 
     /* idle power layer (AC-17) */

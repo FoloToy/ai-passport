@@ -14,10 +14,17 @@ idf_component_register(
          "render_port.c"
          "font_ui.c"
          "cardhome_sm.c"
+         "wifi_sm.c"
+         "wifi_qr.c"
+         "qrcodegen.c"
+         "wifi_port.c"
          "fw/src/power.c"
          "fw/src/card_format.c"
          "fw/src/ble_card_sync.c"
          "${MOCHI_EXTRA_SRCS}"
     INCLUDE_DIRS "." "fw/include"
+    # esp_wifi / esp_netif / esp_http_server / lwip: WIFISET-V1 WiFi Setting
+    # card (SoftAP + httpd + captive DNS + STA join).
     REQUIRES bsp bt nvs_flash esp_timer esp_event esp_lcd
+             esp_wifi esp_netif esp_http_server lwip
 )

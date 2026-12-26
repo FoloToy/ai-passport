@@ -104,19 +104,31 @@ run_static_checks() {
     # idle power timing (AC-17). No ESP-IDF, no renderer.
     if [[ -f tests/test_cardhome_sm.c ]]; then
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
-            tests/test_cardhome_sm.c main/cardhome_sm.c \
+            tests/test_cardhome_sm.c main/cardhome_sm.c main/wifi_sm.c \
             -o "${test_dir}/test_cardhome_sm"
         "${test_dir}/test_cardhome_sm"
     fi
-    # CARDHOME-V1 renderer (SPEC v0.5): layout AC-06/AC-08 numbers, the
-    # render_port contract (exclusive ends, contiguous w*rows, wire order,
-    # DMA reuse, counted errors) and the 10 host-golden scenes.
+    # CARDHOME-V1.1 + WIFISET-V1 renderer (SPEC v1.1 / WIFISET-V1 v0.5.3):
+    # 3-card layout numbers (21/21), the render_port contract (exclusive
+    # ends, contiguous w*rows, wire order, DMA reuse, counted errors), the
+    # 29 host-golden scenes (11 static + 18 animation), the WiFi Setting
+    # scene geometry / QR box and the RAK-4 page byte regression.
     if [[ -f tests/test_cardhome_v1.c ]]; then
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
             -Itests/render_stubs \
             tests/test_cardhome_v1.c main/app_render.c main/font_ui.c \
+            main/wifi_sm.c main/wifi_qr.c main/qrcodegen.c \
             -o "${test_dir}/test_cardhome_v1"
         "${test_dir}/test_cardhome_v1"
+    fi
+    # WIFISET-V1 pure logic (SPEC v0.5.3): WF_* state machine, keys, timers,
+    # password generator, pw_h, QR payload/encoder, reason table, the wf:
+    # log contract and the S1..S4 canonical sequences.
+    if [[ -f tests/test_wifi_sm.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            tests/test_wifi_sm.c main/wifi_sm.c main/wifi_qr.c \
+            main/qrcodegen.c -o "${test_dir}/test_wifi_sm"
+        "${test_dir}/test_wifi_sm"
     fi
     # MODP v1 framing golden vectors (visual loop L1): the device packer,
     # the host decoder and this test must agree byte-for-byte.

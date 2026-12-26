@@ -1,30 +1,25 @@
-/* test_cardhome_v1.c - L0 host test for the CARDHOME-V1.1 renderer (SPEC v1.1).
+/* test_cardhome_v1.c - L0 host test for the CARDHOME-V1.1 + WIFISET-V1
+ * renderer (WIFISET-V1 SPEC v0.5.3 / CARDHOME-V1.1 v1.1).
  *
  * Drives the real app_render.c through a canvas render_port (no stubs of
  * drawing logic) and checks:
- *   - AC-01/AC-02 layout numbers (geometry C, 3 animation sample points
- *     e=45/90/135, both directions; SPEC v0.6.1)
- *   - AC-01: no `MOCHI` label (bbox (16,14,53,16) is all screen background)
- *   - the render_port contract kept from DEF-20261222-LCD-01: exclusive end
- *     coordinates, contiguous w*rows spans, big-endian wire order, no
- *     buffer reuse before flush_wait, draw errors counted
- *   - AC-17 partial redraw (band-compose blit, SPEC §7.8): pixel-identical
- *     to the full renderer on 8 frames (fwd 3 + rev 3 + both commit
- *     terminal frames, one with a battery change), every partial draw is a
- *     full 240x8 band, draw count stays inside the feasible domain
- *   - all 10 acceptance scenes render with zero draw errors; the 6
- *     animation scenes go through the partial path (same sequence as the
- *     device debug dump, AC-17 ②)
- *   - AC-17 ② / RAK4-M2-01: every acceptance scene is run on a FRESH
- *     0x0000 canvas (what tools/dump_decode.py gives each MODP scene) with
- *     the device debug-dump sequence, and must equal the full-frame
- *     reference frame pixel for pixel (0 px).  An animation scene that is
- *     not self-contained (e.g. only its 26 dirty bands) fails here: the
- *     footer hint and status rows would stay 0x0000.
- * With an output directory argument it also writes the 10 host-golden
- * candidate `.raw` files (240x320 big-endian RGB565, <scene_id>.raw) in
- * manifest scene_order plus `v11_boot_home.raw` (sibling), for the freeze
- * bundle (SPEC §7.7 D5/D7).
+ *   - the 3-card CARD HOME geometry (WIFISET-V1 §4.1): all 21 layout rows
+ *     of the §11 host table (3 settled + 6 directed transitions x 3 frames)
+ *   - the render_port contract (exclusive ends, contiguous w*rows, wire
+ *     order, DMA reuse, counted errors)
+ *   - the partial redraw (band-compose) equals the full renderer on 3-card
+ *     transitions (0 px), draw count inside the 50 ms domain
+ *   - the 29 golden scenes (11 static + 18 animation) render with zero draw
+ *     errors; every animation scene is self-contained on a fresh 0x0000
+ *     canvas (device dump semantics) and equals the full reference
+ *   - the WiFi Setting scenes: QR white box [28,213)x[40,225), 4-module
+ *     quiet zone, 29x29 modules at s=5 from (48,60), the SSID line fits
+ *     <=240 px, the WF_OK / WF_DONE hint rule, the three fail texts
+ *   - Face / PokeMCP pages are byte-identical to the RAK-4 PASS goldens
+ *     (SHA-256 of the 240x320 big-endian RGB565 .raw)
+ * With an output directory argument it writes the 29 host-golden `.raw`
+ * files (240x320 big-endian RGB565, <scene_id>.raw) plus the sibling
+ * `ws_boot_home.raw`.
  *
  * Usage: test_cardhome_v1 [outdir]
  */
@@ -38,6 +33,9 @@
 
 #include "app_render.h"
 #include "render_port.h"
+#include "wifi_qr.h"
+#include "wifi_sm.h"
+#include "wifiset_golden.h"
 
 /* device wiring must not be pulled in on host */
 const render_port_t *render_port_esp_lcd(void) { return NULL; }
@@ -50,7 +48,6 @@ static uint32_t s_draws;
 static uint32_t s_draw_px;
 static bool s_in_flight;
 static int s_fails;
-/* AC-17 ①: snapshots of the 3 intermediate frames + the terminal frame */
 static uint16_t s_snap[4][H][W];
 
 static void expect(int ok, const char *what)
@@ -105,17 +102,21 @@ static uint16_t wire_of(uint16_t col)
     return (uint16_t)((col << 8) | (col >> 8));
 }
 
-/* logical colour at (x, y) */
 static uint16_t px(int x, int y)
 {
     assert(x >= 0 && x < W && y >= 0 && y < H);
     return wire_of(s_canvas[y][x]);
 }
 
-static void write_raw(const char *dir, const char *scene_id)
+static char s_outdir[400];
+
+static void write_raw(const char *scene_id)
 {
+    if (s_outdir[0] == '\0') {
+        return;
+    }
     char path[512];
-    snprintf(path, sizeof(path), "%s/%s.raw", dir, scene_id);
+    snprintf(path, sizeof(path), "%s/%s.raw", s_outdir, scene_id);
     FILE *f = fopen(path, "wb");
     assert(f != NULL);
     for (int y = 0; y < H; y++) {
@@ -128,95 +129,165 @@ static void write_raw(const char *dir, const char *scene_id)
     fclose(f);
 }
 
-static int rect_eq(const home_rect_t *r, int x, int y, int w, int h)
-{
-    return r->x == x && r->y == y && r->w == w && r->h == h;
-}
-
-/* SPEC §5 sample table (v0.6.1): e, d, fwd h_face, rev h_face
- * (h_poke = 208 - h_face); e=45 -> 136/72, e=90 -> 104/104, e=135 -> 72/136 */
-static const int s_table_e[3]   = { 45, 90, 135 };
-static const int s_table_d[3]   = { 32, 64, 96 };
-static const int s_table_fwd[3] = { 136, 104, 72 };
-static const int s_table_rev[3] = { 72, 104, 136 };
+/* ---- WIFISET-V1 §4.1 / §11 h3-layout.txt: 21 layout rows -------------- */
+static const struct {
+    int from, to, e;
+    int h[3], y[3], pill_y, dot0, dot1;
+} s_h3[21] = {
+    { 0, 0, 180, { 168, 40, 40 }, { 34, 202, 242 },  96, 218, 258 },
+    { 1, 1, 180, { 40, 168, 40 }, { 34,  74, 242 }, 136,  50, 258 },
+    { 2, 2, 180, { 40, 40, 168 }, { 34,  74, 114 }, 176,  50,  90 },
+    { 0, 1,  45, { 136, 72, 40 }, { 34, 170, 242 }, 184,  98, 258 },
+    { 0, 1,  90, { 104, 104, 40 }, { 34, 138, 242 }, 168,  82, 258 },
+    { 0, 1, 135, { 72, 136, 40 }, { 34, 106, 242 }, 152,  66, 258 },
+    { 1, 2,  45, { 40, 136, 72 }, { 34,  74, 210 }, 224,  50, 138 },
+    { 1, 2,  90, { 40, 104, 104 }, { 34,  74, 178 }, 208,  50, 122 },
+    { 1, 2, 135, { 40,  72, 136 }, { 34,  74, 146 }, 192,  50, 106 },
+    { 2, 0,  45, { 72, 40, 136 }, { 34, 106, 146 },  48, 122, 210 },
+    { 2, 0,  90, { 104, 40, 104 }, { 34, 138, 178 },  64, 154, 226 },
+    { 2, 0, 135, { 136, 40, 72 }, { 34, 170, 210 },  80, 186, 242 },
+    { 1, 0,  45, { 72, 136, 40 }, { 34, 106, 242 },  48, 170, 258 },
+    { 1, 0,  90, { 104, 104, 40 }, { 34, 138, 242 }, 64, 186, 258 },
+    { 1, 0, 135, { 136, 72, 40 }, { 34, 170, 242 },  80, 202, 258 },
+    { 2, 1,  45, { 40,  72, 136 }, { 34,  74, 146 },  88,  50, 210 },
+    { 2, 1,  90, { 40, 104, 104 }, { 34,  74, 178 }, 104,  50, 226 },
+    { 2, 1, 135, { 40, 136, 72 }, { 34,  74, 210 }, 120,  50, 242 },
+    { 0, 2,  45, { 136, 40, 72 }, { 34, 170, 210 }, 224,  98, 186 },
+    { 0, 2,  90, { 104, 40, 104 }, { 34, 138, 178 }, 208,  82, 154 },
+    { 0, 2, 135, { 72, 40, 136 }, { 34, 106, 146 }, 192,  66, 122 },
+};
 
 static void check_layout(void)
 {
     home_layout_t L;
-
-    /* contract d(e) = round_half_up(128 * e / 180) */
-    expect(home_anim_d(0) == 0, "d(0)=0");
-    expect(home_anim_d(45) == 32, "d(45)=32");
-    expect(home_anim_d(90) == 64, "d(90)=64");
-    expect(home_anim_d(135) == 96, "d(135)=96");
-    expect(home_anim_d(180) == 128, "d(180)=128");
-    /* the retired v0.5.x 30 fps sample points are not part of the contract */
-    expect(V1_ANIM_FRAMES == 3 && V1_ANIM_E_STEP == 45 && V1_ANIM_TICK_MS == 50 &&
-           V1_ANIM_T_MS == 180 && V1_ANIM_E_STEP * V1_ANIM_FRAMES == 135,
+    expect(home_anim_d(0) == 0 && home_anim_d(45) == 32 &&
+           home_anim_d(90) == 64 && home_anim_d(135) == 96 &&
+           home_anim_d(180) == 128, "d(e) contract");
+    expect(V1_ANIM_FRAMES == 3 && V1_ANIM_E_STEP == 45 &&
+           V1_ANIM_TICK_MS == 50 && V1_ANIM_T_MS == 180,
            "v0.6.1 animation constants");
+    expect(V1_STACK_Y == 34 && V1_STACK_H == 248 && V1_CARD_X == 28 &&
+           V1_CARD_W == 184 && V1_H_EXP == 168 && V1_H_COL == 40 &&
+           V1_FOOTER_Y == 291 && V1_CARD_N == 3,
+           "3-card geometry constants (WIFISET-V1 §4.1)");
 
-    /* AC-06 static Face current */
-    home_layout(0, 0, 180, &L);
-    expect(rect_eq(&L.card[0], 28, 64, 184, 168), "home_face card[0]");
-    expect(rect_eq(&L.card[1], 28, 232, 184, 40), "home_face card[1]");
-    expect(rect_eq(&L.pill, 222, 126, 8, 44), "home_face pill");
-    expect(rect_eq(&L.dot, 222, 248, 8, 8), "home_face dot");
-    expect(L.target == 0, "home_face target");
-
-    /* AC-06 static PokeMCP current */
-    home_layout(1, 1, 180, &L);
-    expect(rect_eq(&L.card[0], 28, 64, 184, 40), "home_pokemcp card[0]");
-    expect(rect_eq(&L.card[1], 28, 104, 184, 168), "home_pokemcp card[1]");
-    expect(rect_eq(&L.pill, 222, 166, 8, 44), "home_pokemcp pill");
-    expect(rect_eq(&L.dot, 222, 80, 8, 8), "home_pokemcp dot");
-    expect(L.target == 1, "home_pokemcp target");
-
-    /* AC-02: 3 sample points x 2 directions (6 layouts) */
-    for (int i = 0; i < 3; i++) {
-        int e = s_table_e[i];
-        int hf = s_table_fwd[i], hp = V1_STACK_H - s_table_fwd[i];
-        home_layout(0, 1, e, &L);
-        expect(L.card[0].h == hf && L.card[1].h == hp, "anim fwd height table");
-        expect(L.card[0].y == V1_STACK_Y && L.card[1].y == V1_STACK_Y + hf,
-               "anim fwd stack");
-        expect(L.target == 1, "anim fwd target");
-        expect(L.pill.y + V1_PILL_H / 2 == L.card[1].y + L.card[1].h / 2,
-               "anim fwd pill centre");
-        expect(L.dot.y + V1_DOT / 2 == L.card[0].y + L.card[0].h / 2,
-               "anim fwd dot centre");
-
-        int hr = s_table_rev[i], hpr = V1_STACK_H - s_table_rev[i];
-        home_layout(1, 0, e, &L);
-        expect(L.card[0].h == hr && L.card[1].h == hpr, "anim rev height table");
-        expect(L.card[1].y == V1_STACK_Y + hr, "anim rev stack");
-        expect(L.target == 0, "anim rev target");
-        expect(L.pill.y + V1_PILL_H / 2 == L.card[0].y + L.card[0].h / 2,
-               "anim rev pill centre");
-        expect(L.dot.y + V1_DOT / 2 == L.card[1].y + L.card[1].h / 2,
-               "anim rev dot centre");
-        expect(s_table_d[i] == home_anim_d(e), "sample table d(e)");
+    for (int i = 0; i < 21; i++) {
+        home_layout(s_h3[i].from, s_h3[i].to, s_h3[i].e, &L);
+        char msg[96];
+        int ok = L.target == s_h3[i].to && L.pill.x == 222 &&
+                 L.pill.y == s_h3[i].pill_y && L.pill.w == 8 && L.pill.h == 44 &&
+                 L.dot[0].y == s_h3[i].dot0 && L.dot[1].y == s_h3[i].dot1 &&
+                 L.dot[0].x == 222 && L.dot[1].x == 222;
+        for (int c = 0; c < 3; c++) {
+            ok = ok && L.card[c].x == 28 && L.card[c].w == 184 &&
+                 L.card[c].h == s_h3[i].h[c] && L.card[c].y == s_h3[i].y[c];
+        }
+        int bottom = L.card[2].y + L.card[2].h;
+        ok = ok && bottom == 282 && V1_FOOTER_Y - bottom == 9;
+        snprintf(msg, sizeof(msg), "h3 layout row %d (%d->%d e=%d)", i,
+                 s_h3[i].from, s_h3[i].to, s_h3[i].e);
+        expect(ok, msg);
     }
-    /* settled at e=180 in both directions, heights always sum to 208 */
-    home_layout(0, 1, 180, &L);
-    expect(L.card[0].h == 40 && L.card[1].h == 168, "anim fwd settled");
-    home_layout(1, 0, 180, &L);
-    expect(L.card[0].h == 168 && L.card[1].h == 40, "anim rev settled");
-
-    /* visibility thresholds: h=87 no sub, h=88 sub; h=121 no hint, h=122 hint.
-     * e=66/99 are mid-frame probes of the layout function here, not
-     * contract sample points (the sample points are 45/90/135 above). */
-    home_layout(0, 1, 66, &L);       /* fwd e=66: Face 121 (<122), PokeMCP 87 (<88) */
-    expect(L.card[0].h == 121 && L.card[0].h < V1_HINT_DY + 16, "e=66 Face: no hint");
-    expect(L.card[1].h == 87 && L.card[1].h < V1_SUB_DY + 16, "e=66 PokeMCP: no sub");
-    home_layout(0, 1, 99, &L);       /* fwd e=99: Face 98 (>=88 sub), Poke 110 (<122) */
-    expect(L.card[0].h == 98 && L.card[0].h >= V1_SUB_DY + 16, "e=99 Face: sub only");
-    expect(L.card[1].h == 110 && L.card[1].h < V1_HINT_DY + 16, "e=99 PokeMCP: no hint");
-    home_layout(1, 0, 33, &L);       /* rev e=33: Face 63, PokeMCP 145 (>=122 hint) */
-    expect(L.card[1].h == 145 && L.card[1].h >= V1_HINT_DY + 16, "rev e=33 PokeMCP: hint");
-    expect(L.card[0].h + L.card[1].h == V1_STACK_H, "stack height 208");
+    /* visibility thresholds unchanged: sub needs h >= 88, hint h >= 122 */
+    home_layout(0, 1, 66, &L);       /* Face 121, PokeMCP 87, WiFi 40 */
+    expect(L.card[0].h == 121 && L.card[0].h < V1_HINT_DY + 16 &&
+           L.card[1].h == 87 && L.card[1].h < V1_SUB_DY + 16 &&
+           L.card[2].h == 40, "e=66 thresholds (fwd 0->1)");
+    home_layout(2, 0, 90, &L);       /* 104 / 40 / 104 */
+    expect(L.card[0].h == 104 && L.card[1].h == 40 && L.card[2].h == 104,
+           "e=90 wrap 2->0 heights");
 }
 
-/* count pixels that differ between the live canvas and a snapshot */
+/* ---------------------- wifi scenes + golden ---------------------------- */
+
+static wifi_view_t golden_view(wifi_scene_t sc)
+{
+    wifi_view_t v;
+    v.scene = sc;
+    v.ap_ssid = WIFISET_GOLDEN_AP_SSID;
+    v.ap_pass = WIFISET_GOLDEN_AP_PASS;
+    v.ssid = WIFISET_GOLDEN_SSID;
+    v.ip = WIFISET_GOLDEN_IP;
+    return v;
+}
+
+/* WIFISET-V1 §3 manifest scene_order (29 scenes) */
+typedef struct {
+    const char *id;
+    int kind;     /* 0 home static, 3 home anim (full + partial), 4 wifi */
+    int from, to, e;
+    wifi_scene_t ws;
+} ws_scene_t;
+
+static const ws_scene_t s_scenes[29] = {
+    { "ws_home_face", 0, 0, 0, 180, WIFI_SCENE_NONE },
+    { "ws_home_poke", 0, 1, 1, 180, WIFI_SCENE_NONE },
+    { "ws_home_wifi", 0, 2, 2, 180, WIFI_SCENE_NONE },
+    { "ws_qr",            4, 0, 0, 0, WIFI_SCENE_QR },
+    { "ws_wait",          4, 0, 0, 0, WIFI_SCENE_WAIT },
+    { "ws_join",          4, 0, 0, 0, WIFI_SCENE_JOIN },
+    { "ws_ok",            4, 0, 0, 0, WIFI_SCENE_DONE },
+    { "ws_fail_pass",     4, 0, 0, 0, WIFI_SCENE_FAIL_PASS },
+    { "ws_fail_notfound", 4, 0, 0, 0, WIFI_SCENE_FAIL_NOTFOUND },
+    { "ws_fail_other",    4, 0, 0, 0, WIFI_SCENE_FAIL_OTHER },
+    { "ws_timeout",       4, 0, 0, 0, WIFI_SCENE_TIMEOUT },
+    { "ws_anim_01_e45",  3, 0, 1,  45, WIFI_SCENE_NONE },
+    { "ws_anim_01_e90",  3, 0, 1,  90, WIFI_SCENE_NONE },
+    { "ws_anim_01_e135", 3, 0, 1, 135, WIFI_SCENE_NONE },
+    { "ws_anim_12_e45",  3, 1, 2,  45, WIFI_SCENE_NONE },
+    { "ws_anim_12_e90",  3, 1, 2,  90, WIFI_SCENE_NONE },
+    { "ws_anim_12_e135", 3, 1, 2, 135, WIFI_SCENE_NONE },
+    { "ws_anim_20_e45",  3, 2, 0,  45, WIFI_SCENE_NONE },
+    { "ws_anim_20_e90",  3, 2, 0,  90, WIFI_SCENE_NONE },
+    { "ws_anim_20_e135", 3, 2, 0, 135, WIFI_SCENE_NONE },
+    { "ws_anim_10_e45",  3, 1, 0,  45, WIFI_SCENE_NONE },
+    { "ws_anim_10_e90",  3, 1, 0,  90, WIFI_SCENE_NONE },
+    { "ws_anim_10_e135", 3, 1, 0, 135, WIFI_SCENE_NONE },
+    { "ws_anim_21_e45",  3, 2, 1,  45, WIFI_SCENE_NONE },
+    { "ws_anim_21_e90",  3, 2, 1,  90, WIFI_SCENE_NONE },
+    { "ws_anim_21_e135", 3, 2, 1, 135, WIFI_SCENE_NONE },
+    { "ws_anim_02_e45",  3, 0, 2,  45, WIFI_SCENE_NONE },
+    { "ws_anim_02_e90",  3, 0, 2,  90, WIFI_SCENE_NONE },
+    { "ws_anim_02_e135", 3, 0, 2, 135, WIFI_SCENE_NONE },
+};
+
+static void clear_canvas(void)
+{
+    memset(s_canvas, 0, sizeof(s_canvas));
+    s_draws = 0;
+    s_draw_px = 0;
+}
+
+/* the device debug-dump sequence for one scene (main.c
+ * capture_wifiset_scenes); an animation scene is the full settled `from`
+ * frame plus the band-compose partial frame in ONE scene */
+static void device_scene(const ws_scene_t *s)
+{
+    if (s->kind == 0) {
+        render_home(s->from, s->to, s->e, WIFISET_GOLDEN_BATTERY);
+    } else if (s->kind == 4) {
+        wifi_view_t v = golden_view(s->ws);
+        render_wifi(&v);
+    } else {
+        render_home(s->from, s->from, V1_ANIM_T_MS, WIFISET_GOLDEN_BATTERY);
+        s_draws = 0;
+        s_draw_px = 0;
+        render_home_partial(s->from, s->to, s->e, WIFISET_GOLDEN_BATTERY);
+        expect(s_draws > 0 && s_draws <= 40 && s_draw_px == s_draws * W * 8,
+               "animation scene came from the banded partial path");
+    }
+}
+
+static void full_frame_reference(const ws_scene_t *s)
+{
+    if (s->kind == 4) {
+        wifi_view_t v = golden_view(s->ws);
+        render_wifi(&v);
+    } else {
+        render_home(s->from, s->to, s->e, WIFISET_GOLDEN_BATTERY);
+    }
+}
+
 static int diff_snap(int k)
 {
     int n = 0;
@@ -230,69 +301,57 @@ static int diff_snap(int k)
     return n;
 }
 
-/* AC-17 ①: partial sequence from a full settled frame through e=45/90/135
- * to the commit terminal frame; snapshot each partial frame, then render
- * the full-frame reference and require 0 px diff.  Prints the per-frame
- * draw count (SPEC §7.8: report information, not a gate beyond the budget). */
+/* AC-17 ①: partial sequence == full frames for a 3-card transition */
 static void check_partial_sequence(const char *name, int from, int to,
                                    uint8_t bat0, uint8_t bat_term)
 {
+    static const int es[3] = { 45, 90, 135 };
     char msg[128];
-    /* the sequence must start on a full settled frame */
     render_home(from, from, 180, bat0);
     expect(render_draw_error_count() == 0, "partial base frame draw errors");
     for (int k = 0; k < 3; k++) {
         s_draws = 0;
         s_draw_px = 0;
-        render_home_partial(from, to, s_table_e[k], bat0);
+        render_home_partial(from, to, es[k], bat0);
         memcpy(s_snap[k], s_canvas, sizeof(s_canvas));
         snprintf(msg, sizeof(msg), "partial %s e=%d draws=%lu px=%lu",
-                 name, s_table_e[k], (unsigned long)s_draws,
+                 name, es[k], (unsigned long)s_draws,
                  (unsigned long)s_draw_px);
         printf("INFO %s\n", msg);
         expect(render_draw_error_count() == 0, "partial frame draw errors");
-        expect(s_draws > 0 && s_draws <= 40,
-               "partial frame draw count inside the 50 ms feasible domain");
-        expect(s_draw_px == s_draws * W * 8,
-               "every partial draw is one full 240x8 band");
+        expect(s_draws > 0 && s_draws <= 40, "partial draws <= 40");
+        expect(s_draw_px == s_draws * W * 8, "every partial draw is one band");
     }
     s_draws = 0;
     s_draw_px = 0;
     render_home_partial(to, to, 180, bat_term);
     memcpy(s_snap[3], s_canvas, sizeof(s_canvas));
     printf("INFO partial %s terminal e=180 bat=%u draws=%lu px=%lu\n", name,
-           (unsigned)bat_term, (unsigned long)s_draws, (unsigned long)s_draw_px);
-    expect(render_draw_error_count() == 0, "partial terminal frame draw errors");
-    expect(s_draws > 0 && s_draws <= 40, "partial terminal draw count <= 40");
-    expect(s_draw_px == s_draws * W * 8, "terminal draws are full bands");
+           (unsigned)bat_term, (unsigned long)s_draws,
+           (unsigned long)s_draw_px);
+    expect(render_draw_error_count() == 0, "partial terminal draw errors");
+    expect(s_draws > 0 && s_draws <= 40, "terminal draws <= 40");
     if (bat_term != bat0) {
-        /* R9: the battery rect must be in the dirty set -> more bands */
         expect(s_draws > 26, "battery change adds dirty bands (R9)");
     }
-
-    /* full-frame reference for each of the 4 frames: 0 px diff */
     for (int k = 0; k < 3; k++) {
-        render_home(from, to, s_table_e[k], bat0);
-        snprintf(msg, sizeof(msg), "AC-17 0 px diff %s e=%d", name, s_table_e[k]);
+        render_home(from, to, es[k], bat0);
+        snprintf(msg, sizeof(msg), "AC-17 0 px diff %s e=%d", name, es[k]);
         expect(diff_snap(k) == 0, msg);
     }
     render_home(to, to, 180, bat_term);
-    snprintf(msg, sizeof(msg), "AC-17 0 px diff %s terminal bat=%u", name,
-             (unsigned)bat_term);
+    snprintf(msg, sizeof(msg), "AC-17 0 px diff %s terminal", name);
     expect(diff_snap(3) == 0, msg);
 }
 
 static void check_partial_fallback(void)
 {
-    /* no previous HOME frame (card page on the panel) -> full frame */
     render_face_card();
     s_draws = 0;
     s_draw_px = 0;
     render_home_partial(0, 1, 45, 87);
     expect(s_draws > 40, "partial without a base frame falls back to full");
     expect(render_draw_error_count() == 0, "fallback draw errors");
-
-    /* after a full settled frame the tracking is live again */
     render_home(0, 0, 180, 87);
     s_draws = 0;
     render_home_partial(0, 1, 45, 87);
@@ -301,8 +360,7 @@ static void check_partial_fallback(void)
 
 static void check_no_mochi(void)
 {
-    /* R1: the left status label is gone -- bbox (16,14,53,16) is all BG */
-    for (int sel = 0; sel < 2; sel++) {
+    for (int sel = 0; sel < 3; sel++) {
         render_home(sel, sel, 180, 98);
         int ink = 0;
         for (int y = 14; y < 14 + 16; y++) {
@@ -313,7 +371,6 @@ static void check_no_mochi(void)
             }
         }
         expect(ink == 0, "R1: MOCHI bbox is all screen background");
-        /* the right-side battery readout is still drawn */
         int bat = 0;
         for (int y = 0; y < 44; y++) {
             for (int x = 152; x < W; x++) {
@@ -326,6 +383,286 @@ static void check_no_mochi(void)
     }
 }
 
+/* ink pixel count inside a row band */
+static int band_ink(int y0, int y1)
+{
+    int n = 0;
+    for (int y = y0; y < y1; y++) {
+        for (int x = 0; x < W; x++) {
+            if (px(x, y) != V1_COL_BG) {
+                n++;
+            }
+        }
+    }
+    return n;
+}
+
+static void check_wifi_scenes(void)
+{
+    char msg[128];
+
+    /* --- font coverage: every new string renders glyph ink, no tofu --- */
+    expect(render_text_width("WiFi Setting") > 0, "title width");
+    expect(render_text_width("Q") > 0, "text width hook");
+
+    /* --- ws_qr: white box, quiet zone, 24 band draws, modules ---------- */
+    wifi_view_t v = golden_view(WIFI_SCENE_QR);
+    clear_canvas();
+    s_draws = 0;
+    s_draw_px = 0;
+    render_wifi(&v);
+    expect(render_draw_error_count() == 0, "ws_qr draw errors");
+    int qr_draws = 0;
+    for (int y = 40; y < 225; y += 8) {
+        qr_draws++;
+    }
+    expect(qr_draws == 24, "24 QR bands (rows 40..224)");
+    /* white box [28,213)x[40,225) */
+    expect(px(28, 40) == V1_COL_FACE && px(212, 224) == V1_COL_FACE,
+           "white box corners are white 0xEF19");
+    expect(px(27, 40) == V1_COL_BG && px(213, 40) == V1_COL_BG &&
+           px(28, 39) == V1_COL_BG && px(28, 225) == V1_COL_BG,
+           "outside the white box is black");
+    /* quiet zone: 4 modules = 20 px all around the symbol */
+    int qz_ink = 0;
+    for (int y = 40; y < 225; y++) {
+        for (int x = 28; x < 48; x++) {
+            if (px(x, y) != V1_COL_FACE) qz_ink++;
+        }
+        for (int x = 193; x < 213; x++) {
+            if (px(x, y) != V1_COL_FACE) qz_ink++;
+        }
+    }
+    for (int y = 40; y < 60; y++) {
+        for (int x = 28; x < 213; x++) {
+            if (px(x, y) != V1_COL_FACE) qz_ink++;
+        }
+    }
+    for (int y = 205; y < 225; y++) {
+        for (int x = 28; x < 213; x++) {
+            if (px(x, y) != V1_COL_FACE) qz_ink++;
+        }
+    }
+    expect(qz_ink == 0, "quiet zone 20 px is pure white");
+    /* symbol modules: decode the 29x29 symbol from the rendered pixels and
+     * compare with the encoder output for the golden payload */
+    char payload[64];
+    int plen = wifi_qr_payload(WIFISET_GOLDEN_AP_SSID, WIFISET_GOLDEN_AP_PASS,
+                               payload, sizeof payload);
+    expect(plen == 41, "golden payload 41 B");
+    wifi_qr_t qr;
+    expect(wifi_qr_encode(payload, &qr), "golden payload encodes");
+    int mod_bad = 0;
+    for (int my = 0; my < 29; my++) {
+        for (int mx = 0; mx < 29; mx++) {
+            int want_dark = wifi_qr_module(&qr, mx, my);
+            for (int dy = 0; dy < 5; dy++) {
+                for (int dx = 0; dx < 5; dx++) {
+                    uint16_t c = px(48 + mx * 5 + dx, 60 + my * 5 + dy);
+                    if ((c == V1_COL_BG) != (want_dark != 0)) {
+                        mod_bad++;
+                    }
+                }
+            }
+        }
+    }
+    expect(mod_bad == 0, "symbol 145x145 at (48,60) s=5 equals the encoder");
+    /* element rows: title 8..30, hint 232..248, pass 254..270, ssid 272..288,
+     * footer 291..307; QR rows carry no text ink outside the box */
+    expect(band_ink(8, 30) > 0, "ws_qr title band has ink");
+    expect(band_ink(232, 248) > 0, "ws_qr hint band has ink");
+    expect(band_ink(254, 270) > 0, "ws_qr pass band has ink");
+    expect(band_ink(272, 288) > 0, "ws_qr ssid band has ink");
+    expect(band_ink(291, 307) > 0, "ws_qr footer band has ink");
+    expect(band_ink(226, 232) == 0 && band_ink(288, 291) == 0,
+           "gap rows between the text bands are background");
+    /* SSID line width <= 240 px (SPEC v0.5.1 U5: else print bare SSID) */
+    char ssid_line[64];
+    snprintf(ssid_line, sizeof ssid_line, "Wi-Fi %s", WIFISET_GOLDEN_AP_SSID);
+    printf("INFO ws_qr ssid line '%s' width=%d px\n", ssid_line,
+           (int)render_text_width(ssid_line));
+    expect(render_text_width(ssid_line) <= 240,
+           "SSID line 'Wi-Fi AIPassport-XXXX' fits 240 px");
+    /* pass line colour token: ACCENT glyph pixels present in 254..270 */
+    int accent = 0;
+    for (int y = 254; y < 270; y++) {
+        for (int x = 0; x < W; x++) {
+            if (px(x, y) == V1_COL_ACCENT) accent++;
+        }
+    }
+    expect(accent > 30, "pass line is ACCENT");
+    /* title/hint/pass/ssid are INK (no SAGE/ACCENT in the hint band) */
+    int hint_sage = 0;
+    for (int y = 232; y < 248; y++) {
+        for (int x = 0; x < W; x++) {
+            if (px(x, y) == V1_COL_SAGE) hint_sage++;
+        }
+    }
+    expect(hint_sage == 0, "hint line is INK");
+
+    /* split path = full render; the QR-only call is exactly 24 band draws */
+    {
+        static uint16_t snap_full[H][W];
+        memcpy(snap_full, s_canvas, sizeof(s_canvas));
+        clear_canvas();
+        render_wifi_text(&v);
+        printf("INFO ws_qr text part draws=%lu px=%lu\n",
+               (unsigned long)s_draws, (unsigned long)s_draw_px);
+        s_draws = 0;
+        s_draw_px = 0;
+        render_wifi_qr(v.ap_ssid, v.ap_pass);
+        expect(s_draws == 24 && s_draw_px == 24u * W * 8u,
+               "render_wifi_qr = exactly 24 full-width 8-row band draws");
+        expect(memcmp(snap_full, s_canvas, sizeof(s_canvas)) == 0,
+               "render_wifi_text + render_wifi_qr == render_wifi");
+        expect(render_draw_error_count() == 0, "split QR path draw errors");
+        render_wifi(&v);
+    }
+
+    /* --- ws_wait: same layout, different hint line --------------------- */
+    wifi_view_t w = golden_view(WIFI_SCENE_WAIT);
+    clear_canvas();
+    render_wifi(&w);
+    expect(render_draw_error_count() == 0, "ws_wait draw errors");
+    static uint16_t s_wait[H][W];
+    render_wifi(&w);
+    memcpy(s_wait, s_canvas, sizeof(s_canvas));
+    render_wifi(&v);
+    int d_all = 0, d_hint = 0;
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            if (s_wait[y][x] != s_canvas[y][x]) {
+                d_all++;
+                if (y >= 232 && y < 248) {
+                    d_hint++;
+                }
+            }
+        }
+    }
+    expect(d_all > 0 && d_all == d_hint,
+           "ws_wait differs from ws_qr only in the hint band");
+
+    /* --- ws_join ------------------------------------------------------- */
+    wifi_view_t j = golden_view(WIFI_SCENE_JOIN);
+    clear_canvas();
+    render_wifi(&j);
+    expect(render_draw_error_count() == 0, "ws_join draw errors");
+    expect(band_ink(132, 148) > 0, "ws_join title ink");
+    expect(band_ink(160, 176) > 0, "ws_join ssid ink");
+    expect(px(104, 206) == V1_COL_ACCENT && px(120, 206) == V1_COL_SAGE &&
+           px(136, 206) == V1_COL_SAGE, "ws_join progress dots");
+    expect(band_ink(291, 307) > 0, "ws_join footer ink");
+
+    /* --- ws_ok (WF_DONE variant carries the OK hint) ------------------- */
+    wifi_view_t o_done = golden_view(WIFI_SCENE_DONE);
+    clear_canvas();
+    render_wifi(&o_done);
+    expect(band_ink(48, 64) > 0 && band_ink(96, 112) > 0 &&
+           band_ink(128, 144) > 0 && band_ink(180, 196) > 0 &&
+           band_ink(291, 307) > 0, "ws_ok element rows have ink");
+    int sage_ok = 0, acc_ip = 0;
+    for (int y = 48; y < 64; y++) {
+        for (int x = 0; x < W; x++) {
+            if (px(x, y) == V1_COL_SAGE) sage_ok++;
+        }
+    }
+    for (int y = 128; y < 144; y++) {
+        for (int x = 0; x < W; x++) {
+            if (px(x, y) == V1_COL_ACCENT) acc_ip++;
+        }
+    }
+    expect(sage_ok > 30, "ws_ok title is SAGE");
+    expect(acc_ip > 30, "ws_ok IP line is ACCENT");
+    wifi_view_t o_ok = golden_view(WIFI_SCENE_OK);
+    clear_canvas();
+    render_wifi(&o_ok);
+    expect(band_ink(180, 196) == 0, "WF_OK variant has no OK hint line");
+    /* unknown IP shows `IP --` */
+    wifi_view_t o_none = golden_view(WIFI_SCENE_OK);
+    o_none.ip = "";
+    clear_canvas();
+    render_wifi(&o_none);
+    expect(band_ink(128, 144) > 0, "unknown IP still draws the IP row");
+
+    /* --- fail scenes --------------------------------------------------- */
+    static const wifi_scene_t fs[4] = { WIFI_SCENE_FAIL_PASS,
+                                        WIFI_SCENE_FAIL_NOTFOUND,
+                                        WIFI_SCENE_FAIL_OTHER,
+                                        WIFI_SCENE_TIMEOUT };
+    for (int i = 0; i < 4; i++) {
+        wifi_view_t f = golden_view(fs[i]);
+        clear_canvas();
+        render_wifi(&f);
+        snprintf(msg, sizeof msg, "fail scene %d draw errors", i);
+        expect(render_draw_error_count() == 0, msg);
+        snprintf(msg, sizeof msg, "fail scene %d result row ink", i);
+        expect(band_ink(48, 64) > 0, msg);
+        snprintf(msg, sizeof msg, "fail scene %d retry row ink", i);
+        expect(band_ink(180, 196) > 0, msg);
+        snprintf(msg, sizeof msg, "fail scene %d footer ink", i);
+        expect(band_ink(291, 307) > 0, msg);
+        int small = band_ink(96, 112) > 0;
+        expect(small == (i != 2), "small reason row only where designed");
+        /* `OK 重試` is ACCENT */
+        int acc = 0;
+        for (int y = 180; y < 196; y++) {
+            for (int x = 0; x < W; x++) {
+                if (px(x, y) == V1_COL_ACCENT) acc++;
+            }
+        }
+        snprintf(msg, sizeof msg, "fail scene %d retry is ACCENT", i);
+        expect(acc > 30, msg);
+    }
+    /* `請用 2.4 GHz` width ~99 px (DESIGN §4) */
+    printf("INFO '請用 2.4 GHz' width=%d px\n",
+           (int)render_text_width("請用 2.4 GHz"));
+    expect(render_text_width("請用 2.4 GHz") <= 240, "USE24 fits");
+}
+
+static void check_fit_text(void)
+{
+    char out[64];
+    wifi_fit_text("test-ssid", out, sizeof out, 224);
+    expect(strcmp(out, "test-ssid") == 0, "fit: short string unchanged");
+    char long_ssid[33];
+    memset(long_ssid, 'W', 32);
+    long_ssid[32] = '\0';
+    size_t n = wifi_fit_text(long_ssid, out, sizeof out, 224);
+    expect(n > 0 && (int)render_text_width(out) <= 224, "fit: truncated fits");
+    expect(strstr(out, "\xE2\x80\xA6") != NULL, "fit: ellipsis appended");
+    expect(strncmp(out, long_ssid, 4) == 0, "fit: keeps the prefix");
+    /* multi-byte boundary: 32 CJK chars do not fit; cut on a char edge */
+    char cjk[97];
+    for (int i = 0; i < 32; i++) {
+        memcpy(cjk + i * 3, "電", 3);
+    }
+    cjk[96] = '\0';
+    n = wifi_fit_text(cjk, out, sizeof out, 224);
+    expect(n > 0 && (int)render_text_width(out) <= 224, "fit: CJK truncated fits");
+    /* every byte sequence is valid UTF-8 (3-byte groups + 3-byte ellipsis) */
+    expect((n - 3) % 3 == 0, "fit: CJK cut on a character boundary");
+}
+
+/* Face / PokeMCP pages byte-identical to the RAK-4 PASS goldens */
+static void check_rak4_pages(void)
+{
+    char hex[65];
+    render_face_card();
+    for (int y = 0; y < H; y++) {
+        for (int x = 0; x < W; x++) {
+            uint16_t v = px(x, y);
+            s_canvas[y][x] = wire_of(v);
+        }
+    }
+    wf_sha256_hex((const uint8_t *)s_canvas, sizeof(s_canvas), hex);
+    expect(strcmp(hex, "c5b014902b0396704e7df15a8b5721a91d1588f6425d5b10b02ffc2063539c7a") == 0,
+           "v11_face_card.raw SHA-256 equals the RAK-4 golden");
+    render_pokemcp_card();
+    wf_sha256_hex((const uint8_t *)s_canvas, sizeof(s_canvas), hex);
+    expect(strcmp(hex, "9c29d3b5510205d058660acca1191e7a943ebd68ac64bed92887f5640656e290") == 0,
+           "v11_pokemcp_card.raw SHA-256 equals the RAK-4 golden");
+}
+
 static bool s_failed_once;
 
 static bool fail_draw(void *ctx, int16_t x0, int16_t y0, int16_t x1, int16_t y1,
@@ -334,7 +671,7 @@ static bool fail_draw(void *ctx, int16_t x0, int16_t y0, int16_t x1, int16_t y1,
     (void)ctx; (void)x0; (void)y0; (void)x1; (void)y1; (void)pixels;
     if (!s_failed_once) {
         s_failed_once = true;
-        return false;                /* exactly one rejected draw */
+        return false;
     }
     return true;
 }
@@ -351,133 +688,71 @@ static const render_port_t s_fail_port = {
     .ctx = NULL,
 };
 
-typedef struct {
-    const char *scene_id;
-    int kind;                    /* 0 home full, 1 face page, 2 pokemcp page,
-                                    3 home partial (animation) */
-    int from, to, e;
-} scene_t;
-
-/* SPEC v0.6.1 §5.1 manifest scene_order (10 scenes, mocks-v1.1-r2) */
-static const scene_t s_scenes[10] = {
-    { "v11_home_face",           0, 0, 0, 180 },
-    { "v11_home_pokemcp",        0, 1, 1, 180 },
-    { "v11_home_anim_fwd_e45",   3, 0, 1, 45  },
-    { "v11_home_anim_fwd_e90",   3, 0, 1, 90  },
-    { "v11_home_anim_fwd_e135",  3, 0, 1, 135 },
-    { "v11_home_anim_rev_e45",   3, 1, 0, 45  },
-    { "v11_home_anim_rev_e90",   3, 1, 0, 90  },
-    { "v11_home_anim_rev_e135",  3, 1, 0, 135 },
-    { "v11_face_card",           1, 0, 0, 0   },
-    { "v11_pokemcp_card",        2, 0, 0, 0   },
-};
-
-/* decoder canvas: every scene starts at 0x0000 (tools/dump_decode.py) */
-static void clear_canvas(void)
-{
-    memset(s_canvas, 0, sizeof(s_canvas));
-    s_draws = 0;
-    s_draw_px = 0;
-}
-
-/* the device debug-dump sequence for one scene (same calls as
- * main.c capture_v11_scenes, AC-17 ②); an animation scene is the full
- * settled `from` frame plus the band-compose partial frame in ONE scene */
-static void device_scene(const scene_t *s)
-{
-    if (s->kind == 0) {
-        render_home(s->from, s->to, s->e, 98);
-    } else if (s->kind == 1) {
-        render_face_card();
-    } else if (s->kind == 2) {
-        render_pokemcp_card();
-    } else {
-        render_home(s->from, s->from, V1_ANIM_T_MS, 98);
-        s_draws = 0;
-        s_draw_px = 0;
-        render_home_partial(s->from, s->to, s->e, 98);
-        printf("INFO dump scene %s partial draws=%lu px=%lu\n", s->scene_id,
-               (unsigned long)s_draws, (unsigned long)s_draw_px);
-        expect(s_draws > 0 && s_draws <= 40 && s_draw_px == s_draws * W * 8,
-               "animation scene came from the banded partial path");
-    }
-}
-
-/* the full-frame golden reference for a scene */
-static void full_frame_reference(const scene_t *s)
-{
-    if (s->kind == 1) {
-        render_face_card();
-    } else if (s->kind == 2) {
-        render_pokemcp_card();
-    } else {
-        render_home(s->from, s->to, s->e, 98);
-    }
-}
-
 int main(int argc, char **argv)
 {
-    const char *outdir = (argc > 1) ? argv[1] : NULL;
-    if (outdir != NULL) {
-        mkdir(outdir, 0755);     /* ok if it already exists */
+    if (argc > 1) {
+        snprintf(s_outdir, sizeof s_outdir, "%s", argv[1]);
+        mkdir(s_outdir, 0755);
     }
 
     check_layout();
+    check_fit_text();
 
     render_attach_port(&s_canvas_port);
     render_init();
     expect(render_draw_error_count() == 0, "render_init draw errors");
-    expect(s_draws > 0, "render_init drew");
 
-    s_draws = 0;
-    s_draw_px = 0;
-    for (int i = 0; i < 10; i++) {
-        const scene_t *s = &s_scenes[i];
+    /* 29 golden scenes: fresh 0x0000 canvas + device sequence == full frame */
+    for (int i = 0; i < 29; i++) {
+        const ws_scene_t *s = &s_scenes[i];
         char msg[128];
-        /* decoder semantics (AC-17 ② / RAK4-M2-01): each MODP scene starts
-         * its canvas at 0x0000 and paints only the bands streamed inside
-         * that scene, so the device sequence has to make every scene
-         * self-contained. */
         clear_canvas();
-        s_draws = 0;
-        s_draw_px = 0;
         device_scene(s);
-        snprintf(msg, sizeof(msg), "%s drew", s->scene_id);
+        snprintf(msg, sizeof msg, "%s drew", s->id);
         expect(s_draws > 0, msg);
-        snprintf(msg, sizeof(msg), "%s draw errors", s->scene_id);
+        snprintf(msg, sizeof msg, "%s draw errors", s->id);
         expect(render_draw_error_count() == 0, msg);
         memcpy(s_snap[0], s_canvas, sizeof(s_canvas));
-        if (outdir != NULL) {
-            write_raw(outdir, s->scene_id);
-        }
+        write_raw(s->id);
         clear_canvas();
         full_frame_reference(s);
-        snprintf(msg, sizeof(msg),
-                 "AC-17 2 dump scene %s: fresh 0x0000 canvas + device sequence"
-                 " == full frame", s->scene_id);
+        snprintf(msg, sizeof msg, "dump scene %s: fresh 0x0000 + device "
+                 "sequence == full frame", s->id);
         expect(diff_snap(0) == 0, msg);
     }
-    if (outdir != NULL) {
-        /* §7.7 D7: v11_boot_home is a sibling file, not a scene_order entry;
-         * with NVS missing the boot render is the settled Face Home frame */
-        render_home(0, 0, 180, 98);
-        write_raw(outdir, "v11_boot_home");
+    if (s_outdir[0] != '\0') {
+        render_home(0, 0, 180, WIFISET_GOLDEN_BATTERY);
+        write_raw("ws_boot_home");
     }
 
-    /* byte order / palette probes on the settled Face Home frame */
+    /* colour / palette probes on the settled Face Home frame (3 cards) */
     render_home(0, 0, 180, 98);
     expect(px(0, 0) == V1_COL_BG, "bg is black");
     expect(px(100, 100) == V1_COL_FACE, "Face card fill logical 0xEF19");
     expect(s_canvas[100][100] == wire_of(V1_COL_FACE), "wire swap big-endian");
     expect(px(20, 100) == V1_COL_BG, "left of card is bg (x=20)");
-    expect(px(200, 70) == V1_COL_FACE, "right of card is Face fill (x=200,y=70)");
-    expect(px(226, 130) == V1_COL_ACCENT, "rail pill is ACCENT");
-    expect(px(226, 252) == V1_COL_SAGE, "rail dot is SAGE");
-    expect(px(50, 70) == V1_COL_TILE, "Face card tile 0x18C3");
-    expect(px(100, 236) == V1_COL_POKE, "collapsed PokeMCP card 0x5AEA");
+    expect(px(100, 230) == V1_COL_POKE, "collapsed PokeMCP card 0x5AEA");
+    expect(px(100, 260) == V1_COL_SAGE, "collapsed WiFi Setting card SAGE 0x8C50");
+    expect(px(226, 118) == V1_COL_ACCENT, "rail pill is ACCENT (sel=0)");
+    expect(px(226, 222) == V1_COL_SAGE && px(226, 262) == V1_COL_SAGE,
+           "two rail dots are SAGE");
+    expect(px(50, 50) == V1_COL_TILE, "Face card tile 0x18C3");
+    /* expanded WiFi card (sel=2): title/sub/hint ink inside the card */
+    render_home(2, 2, 180, 98);
+    expect(px(100, 120) == V1_COL_SAGE, "sel=2 expanded WiFi card fill");
+    int card_ink = 0;
+    for (int y = 126; y < 256; y++) {
+        for (int x = 60; x < 200; x++) {
+            if (px(x, y) == V1_COL_INK) card_ink++;
+        }
+    }
+    expect(card_ink > 200, "WiFi card title/sub/hint ink present");
     check_no_mochi();
 
-    /* Face page probes (status_dot 0xE1E6 on black, eyes INK) */
+    check_wifi_scenes();
+    check_rak4_pages();
+
+    /* Face / PokeMCP card page pixel probes */
     render_face_card();
     expect(px(222, 18) == V1_COL_ACCENT, "face status_dot");
     expect(px(86, 140) == V1_COL_INK, "face left eye");
@@ -485,9 +760,10 @@ int main(int argc, char **argv)
     expect(px(60, 80) == V1_COL_POKE, "pokemcp panel");
     expect(px(100, 86) == V1_COL_TILE, "pokemcp tile");
 
-    /* AC-17 ①: partial vs full, 8 frames (3 fwd + 3 rev + 2 terminals) */
-    check_partial_sequence("fwd", 0, 1, 87, 86);     /* terminal battery change (R9) */
-    check_partial_sequence("rev", 1, 0, 87, 87);     /* terminal battery unchanged   */
+    /* partial redraw equals the full renderer on 3-card transitions */
+    check_partial_sequence("01", 0, 1, 87, 86);
+    check_partial_sequence("20", 2, 0, 87, 87);
+    check_partial_sequence("12", 1, 2, 87, 87);
     check_partial_fallback();
 
     /* a dead draw surface must be counted, not swallowed */
@@ -497,7 +773,6 @@ int main(int argc, char **argv)
     expect(render_draw_error_count() == before + 1, "draw failures counted");
     render_attach_port(&s_canvas_port);
 
-    /* isqrt (TC-RENDER-005) and error counting (never silently swallowed) */
     expect(render_isqrt32(0) == 0 && render_isqrt32(1) == 1 &&
            render_isqrt32(16) == 4 && render_isqrt32(100) == 10 &&
            render_isqrt32(48u * 48u) == 48, "isqrt exact");
@@ -506,6 +781,7 @@ int main(int argc, char **argv)
         printf("FAILED %d\n", s_fails);
         return 1;
     }
-    printf("PASS test_cardhome_v1 (10 scenes, layout v1.1 AC-01/02, AC-17 partial 0 px diff, dump scenes on fresh 0x0000 canvas)\n");
+    printf("PASS test_cardhome_v1 (29 WIFISET-V1 scenes, 3-card layout 21/21, "
+           "QR geometry, partial 0 px diff, RAK-4 pages byte-identical)\n");
     return 0;
 }

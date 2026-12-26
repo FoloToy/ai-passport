@@ -480,3 +480,25 @@ void mochi_ble_pump(void)
      * is driven from the app task via sync_tick. Kept for the app-task
      * call site so future deferred work has a landing place. */
 }
+
+/* WIFISET-V1 §5 / AC-10: entering the WiFi Setting card must stop BLE
+ * (NimBLE holds 61.8-68.8 KB on this no-PSRAM part); BLE is NOT restarted
+ * when the card is left.  Idempotent: the second call is a no-op. */
+static bool s_ble_stopped;
+
+void mochi_ble_stop(void)
+{
+    if (s_ble_stopped) {
+        return;
+    }
+    s_ble_stopped = true;
+    s_conn = BLE_HS_CONN_HANDLE_NONE;
+    s_notify_enabled = false;
+    (void)nimble_port_stop();
+    (void)nimble_port_deinit();
+}
+
+bool mochi_ble_is_stopped(void)
+{
+    return s_ble_stopped;
+}
