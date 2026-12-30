@@ -1,6 +1,7 @@
-// app_render.h - CARDHOME-V1.1 + WIFISET-V1 renderer (SPEC v1.1 / WIFISET-V1
-// v0.5.3): palette, geometry, layout and scene API. Every number mirrors the
-// SPEC so the host tests reference the same constants the renderer draws with.
+// app_render.h - CARDHOME-V1.2 + WIFISET-V1 renderer (SPEC v1.2 v0.5 /
+// WIFISET-V1 v0.5.3): palette, geometry, layout and scene API. Every number
+// mirrors the SPEC so the host tests reference the same constants the
+// renderer draws with.
 #ifndef APP_RENDER_H
 #define APP_RENDER_H
 
@@ -17,35 +18,60 @@
 #define V1_COL_SAGE   0x8C50u   /* #8E8B80 rail dot, footer hints, WiFi card */
 #define V1_COL_TILE   0x18C3u   /* #1A1A18 icon tile; text on the Face card  */
 
-/* ---- geometry (WIFISET-V1 §4.1: 3-card stack 34..282) ------------------ */
-#define V1_CARD_X          28
-#define V1_CARD_W          184
-#define V1_CARD_R          12
-#define V1_STACK_Y         34   /* 3-card stack: 34..282 (248)               */
-#define V1_STACK_H         248
-#define V1_CARD_GAP        0
-#define V1_H_EXP           168
-#define V1_H_COL           40
-#define V1_TILE            40
-#define V1_TILE_DX         12
-#define V1_TILE_DY         0
-#define V1_TEXT_RIGHT_PAD  14
-#define V1_TITLE_DY        12
-#define V1_SUB_DY          72
-#define V1_HINT_DY         106
-#define V1_RAIL_X          222
-#define V1_RAIL_W          8
-#define V1_PILL_H          44
-#define V1_DOT             8
-#define V1_FOOTER_Y        291
-#define V1_STATUS_Y        14
-#define V1_ANIM_T_MS       180
-/* V1.1 animation contract (SPEC v1.1 §7.3, v0.6.1): tick P = 50 ms, 3
- * intermediate frames e = 45/90/135, T = 180 ms unchanged. */
-#define V1_ANIM_TICK_MS    50
-#define V1_ANIM_FRAMES     3
-#define V1_ANIM_E_STEP     45
+/* ---- geometry: CARDHOME-V1.2 HOME_GRID (SPEC v1.2 §7.4, DESIGN §1) ----- */
+#define V12_GRID_X         52
+#define V12_GRID_Y         48
+#define V12_CELL           64   /* cell width and height                      */
+#define V12_CELL_GAP       8    /* horizontal and vertical gutter             */
+#define V12_CELL_STEP      (V12_CELL + V12_CELL_GAP)   /* 72                 */
+#define V12_CELL_R         8
+#define V12_CELL_COUNT     4    /* 2x2; cell 3 = the blank (unselectable) one */
+#define V12_PANEL_X        28
+#define V12_PANEL_Y        196
+#define V12_PANEL_W        184
+#define V12_PANEL_H        96
+#define V12_PANEL_R        8
+#define V12_PILL_X         84   /* `OK 開始` pill [84,156)x[254,278)          */
+#define V12_PILL_Y         254
+#define V12_PILL_W         72
+#define V12_PILL_H         24
+#define V12_PILL_R         8
+#define V12_RAIL_X         184  /* rail pill [184,232)x[12,32)                */
+#define V12_RAIL_Y         12
+#define V12_RAIL_W         48
+#define V12_RAIL_H         20
+#define V12_RAIL_R         10
+#define V12_RAIL_DOT       6    /* dot Ø6, centres x = 195 / 208 / 221        */
+#define V12_RAIL_DOT_X0    192
+#define V12_RAIL_DOT_STEP  13
+#define V12_RAIL_DOT_Y     19
+#define V12_BATT_X         16   /* battery outline [16,42)x[15,27)            */
+#define V12_BATT_Y         15
+#define V12_BATT_W         26
+#define V12_BATT_H         12
+#define V12_BATT_NUB_X     42
+#define V12_BATT_NUB_W     3
+#define V12_BATT_NUB_H     6
+#define V12_BATT_PCT_X     46   /* percentage text starts at x=46, y=14..33   */
+#define V12_BATT_PCT_Y     14
+#define V12_HINT_Y         296  /* bottom hint line y 296..312                */
+#define V12_HINT_LEFT_X    8
+#define V12_HINT_RIGHT_X   232
+#define V12_CELL_LABEL_DY  36   /* short label top inside a cell              */
+#define V12_ICON_DY        18   /* icon centre y offset inside a cell         */
 
+/* available[3] bit mask (SPEC v1.2 §7.1 / §11 R2) */
+#define V12_AVAIL_FACE     0x01u
+#define V12_AVAIL_POKEMCP  0x02u
+#define V12_AVAIL_WIFI     0x04u
+#define V12_AVAIL_ALL      0x07u
+
+/* CARDHOME-V1.2 tokens (DESIGN §2; logical RGB565) */
+#define V12_COL_NEW_GREY   0x840Fu  /* #85817E preparing panel / border       */
+#define V12_COL_NEW_BLANK  0x0841u  /* #0B0908 blank cell fill                */
+
+/* ---- WIFISET-V1 card pages (unchanged constants) ----------------------- */
+#define V1_FOOTER_Y        291
 #define V1_CARD_FACE       0
 #define V1_CARD_POKEMCP    1
 #define V1_CARD_WIFI       2
@@ -54,27 +80,28 @@
 typedef struct { int16_t x, y, w, h; } home_rect_t;
 
 typedef struct {
-    home_rect_t card[V1_CARD_N]; /* [Face], [PokeMCP], [WiFi Setting]        */
-    home_rect_t pill;      /* rail pill on the current (target) card centre  */
-    home_rect_t dot[2];    /* rail dots on the two other card centres        */
-    int8_t    target;      /* card the pill points at (0/1/2)               */
-} home_layout_t;
+    home_rect_t cell[V12_CELL_COUNT]; /* 2x2 grid; cell[3] is the blank cell */
+    home_rect_t panel;     /* preview panel [28,212)x[196,292)               */
+    home_rect_t pill;      /* `OK 開始` pill [84,156)x[254,278)              */
+    home_rect_t rail;      /* rail pill [184,232)x[12,32)                    */
+    home_rect_t dot[3];    /* rail dots, index = card                         */
+    home_rect_t batt;      /* battery outline [16,42)x[15,27)                */
+} home_grid_layout_t;
 
-/* SPEC AC-08(a): d = round_half_up(128 * e / 180), clamped to 0..180 */
-int16_t home_anim_d(int e_ms);
-
-/* SPEC §4.1 home_layout(from, to, e): card heights + rail at elapsed e
- * (generalised to the 3-card stack: `from` collapses 168-d, `to` expands
- * 40+d, the third card stays 40).  from == to is the settled frame. */
-void home_layout(int from, int to, int e_ms, home_layout_t *out);
+/* SPEC v1.2 §7.4 geometry table (host tests use the same numbers). */
+void home_grid_layout(home_grid_layout_t *out);
 
 void render_init(void);
-/* Full-frame Home paint at elapsed `e_ms` of the from->to transition;
- * render_home(sel, sel, V1_ANIM_T_MS, pct) is the static Home_<sel> frame. */
-void render_home(int from, int to, int e_ms, uint8_t battery_pct);
-/* Partial redraw for the animation (band-compose blit, banded 240x8
- * draws, pixel-identical to render_home()). */
-void render_home_partial(int from, int to, int e_ms, uint8_t battery_pct);
+/* CARDHOME-V1.2 HOME_GRID frame (SPEC v1.2 §7.1): status bar + 2x2 icon
+ * grid + preview panel + bottom hints.  `sel` = 0 Face / 1 PokeMCP /
+ * 2 WiFi Setting; `avail_mask` = V12_AVAIL_* bits. */
+void render_home_grid(uint8_t sel, uint8_t avail_mask, uint8_t battery_pct);
+/* Selection repaint (SPEC v1.2 §7.1 "選格只重繪面板與焦點邊框"): repaints
+ * the preview panel, the two cells whose border changed, the rail dots and
+ * (when it follows the selection) the right hint / battery.  Pixel-identical
+ * to render_home_grid() of the new state (host test asserts 0 px diff). */
+void render_home_grid_partial(uint8_t sel, uint8_t avail_mask,
+                              uint8_t battery_pct);
 void render_face_card(void);      /* Face page (RAK-4 bytes unchanged)   */
 void render_pokemcp_card(void);   /* PokeMCP page (RAK-4 bytes unchanged)*/
 void render_colorpage(void);      /* 5-band RGB565 self-test page        */

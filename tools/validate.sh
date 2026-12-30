@@ -99,9 +99,9 @@ run_static_checks() {
             tests/test_key_guard.c -o "${test_dir}/test_key_guard"
         "${test_dir}/test_key_guard"
     fi
-    # CARDHOME-V1 pure-logic state machine (SPEC v0.6 §7.1/§7.2/§7.4):
-    # gesture matrix, animation window (AC-08/09), HAPPY, NVS last_card,
-    # idle power timing (AC-17). No ESP-IDF, no renderer.
+    # CARDHOME-V1.2 pure-logic state machine (SPEC v1.2 §7.1-§7.3):
+    # HOME_GRID selection / open / blocked / back, NVS last_card write rule,
+    # dim/off wake without replay, HAPPY, idle power timing. No ESP-IDF.
     if [[ -f tests/test_cardhome_sm.c ]]; then
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
             tests/test_cardhome_sm.c main/cardhome_sm.c main/wifi_sm.c \
@@ -120,6 +120,17 @@ run_static_checks() {
             main/wifi_sm.c main/wifi_qr.c main/qrcodegen.c \
             -o "${test_dir}/test_cardhome_v1"
         "${test_dir}/test_cardhome_v1"
+    fi
+    # CARDHOME-V1.2 HOME_GRID renderer (SPEC v1.2 v0.5 §7.1/§7.4): geometry,
+    # 5 states + palette whitelist, partial == full, 15 capture scenes,
+    # RAK-4 page regression.
+    if [[ -f tests/test_cardhome_v12.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            -Itests/render_stubs \
+            tests/test_cardhome_v12.c main/app_render.c main/font_ui.c \
+            main/wifi_sm.c main/wifi_qr.c main/qrcodegen.c \
+            -o "${test_dir}/test_cardhome_v12"
+        "${test_dir}/test_cardhome_v12"
     fi
     # WIFISET-V1 pure logic (SPEC v0.5.3): WF_* state machine, keys, timers,
     # password generator, pw_h, QR payload/encoder, reason table, the wf:

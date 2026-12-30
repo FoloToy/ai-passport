@@ -180,112 +180,92 @@ static ch_event_t map_key(int port_btn)
     }
 }
 
-/* ------------- AC-19 measurement lines (SPEC §7.4, v0.6.2/v0.6.3) ------ */
+/* --------- AC-14 measurement lines (SPEC v1.2 §7 AC-14, §7.3) ---------- */
 /* Release variant only (`CONFIG_MOCHI_DEBUG_DUMP=n`); the debug variant's
  * console bytes and MODP capture stream stay unchanged.  `ms` wraps only
- * render_home() (every band is drawn and flush_wait'ed inside it), so no
- * log I/O is inside the measurement.  Intermediate-frame timings are kept
- * in RAM and printed after the `ui: commit` line (SPEC §7.4 line-order).
- * v0.6.3 Q2: only the frames the state machine marks `measure` (boot first
- * frame, animation frames, commit terminal frame) are timed and logged --
- * wake / back / battery redraws call render_home() without `perf:` lines. */
+ * render_home_grid()/render_home_grid_partial() (every draw is flushed
+ * inside it), so no log I/O is inside the measurement.
+ *
+ * Frames the state machine marks `measure` (boot first frame, every
+ * selection frame, the back-to-home frame) emit exactly one
+ * `perf: frame kind=home ms=<u>` line.
+ *
+ * AC-14 heap segment (N = 30 selections): after the boot heap lines the
+ * segment opens with `heap: stage=before_select free=<u>`; every selection
+ * frame samples the free heap right before the render and keeps the
+ * minimum; after the 30th selection of the segment the terminal lines
+ * `heap: stage=select_min free=<u>` and `heap: stage=after_select free=<u>`
+ * are printed and the next segment opens immediately (`before_select`). */
 #if !CONFIG_MOCHI_DEBUG_DUMP
-static struct {
-    const char *dir;        /* "fwd" | "rev" */
-    uint16_t e;
-    uint32_t ms;
-    uint32_t t;             /* ms from `ui: select` to render start (AC-04) */
-} s_perf_anim[CH_ANIM_FRAMES];
-static uint8_t  s_perf_anim_n;
+#define SELECT_SEG_N 30u   /* AC-14: 30 consecutive selections per segment */
+
 static uint32_t s_heap_pre_ui;
 static uint32_t s_heap_post_ui;
-static uint32_t s_heap_before_switch;   /* AC-08: sampled when the window opens */
-static uint32_t s_heap_anim_min;        /* min over the 3 intermediate frames  */
-static uint32_t s_heap_after_anim;      /* after the commit terminal frame     */
-static bool     s_anim_window;          /* inside an animation window          */
+static bool     s_sel_seg_open;   /* a selection segment is open          */
+static uint32_t s_sel_n;          /* selection frames seen in the segment */
+static uint32_t s_sel_min;        /* min free heap sampled before render  */
 
 static uint32_t perf_us_to_ms(int64_t us)
 {
     return (uint32_t)((us + 500) / 1000);
 }
 
-/* Animation frames are buffered and printed after the `ui: commit` line in
- * the SPEC §7.4 order: perf anim x3 -> perf home -> heap before_switch ->
- * heap anim_min -> heap after_anim.  The boot frame prints the home line
- * only (no animation window open). */
-static void perf_frame_home(int from, int to, int e, uint32_t ms, uint32_t t_ms)
+static void select_seg_open(void)
 {
-    if (from != to && e < V1_ANIM_T_MS) {
-        if (s_perf_anim_n < CH_ANIM_FRAMES) {
-            s_perf_anim[s_perf_anim_n].dir = (to > from) ? "fwd" : "rev";
-            s_perf_anim[s_perf_anim_n].e = (uint16_t)e;
-            s_perf_anim[s_perf_anim_n].ms = ms;
-            s_perf_anim[s_perf_anim_n].t = t_ms;
-            s_perf_anim_n++;
-        }
-        return;
-    }
-    for (uint8_t i = 0; i < s_perf_anim_n; i++) {
-        ESP_LOGI(TAG, "perf: frame kind=anim dir=%s e=%u ms=%u t=%u",
-                 s_perf_anim[i].dir, (unsigned)s_perf_anim[i].e,
-                 (unsigned)s_perf_anim[i].ms, (unsigned)s_perf_anim[i].t);
-    }
-    s_perf_anim_n = 0;
-    ESP_LOGI(TAG, "perf: frame kind=home ms=%u", (unsigned)ms);
-    if (s_anim_window) {
-        s_anim_window = false;
-        ESP_LOGI(TAG, "heap: stage=before_switch free=%u",
-                 (unsigned)s_heap_before_switch);
-        ESP_LOGI(TAG, "heap: stage=anim_min free=%u",
-                 (unsigned)s_heap_anim_min);
-        ESP_LOGI(TAG, "heap: stage=after_anim free=%u",
-                 (unsigned)s_heap_after_anim);
-    }
+    s_sel_seg_open = true;
+    s_sel_n = 0;
+    s_sel_min = 0xFFFFFFFFu;
+    ESP_LOGI(TAG, "heap: stage=before_select free=%u",
+             (unsigned)esp_get_free_heap_size());
 }
 
 /* Home frame paint with the battery level.  Release variant times it, but
- * only when the state machine flags the frame `measure` (SPEC §7.4); anim
- * frames and the commit terminal frame paint through the band-compose
- * partial path (§7.8 ④) and sample `anim_min` / `after_anim`. */
-static void render_home_batt(const ch_render_t *r)
+ * only when the state machine flags the frame `measure`; selection frames
+ * paint through render_home_grid_partial() (panel + changed cells) and
+ * sample the AC-14 heap minimum before the render. */
+static void render_home_grid_batt(const ch_render_t *r)
 {
-    bool anim = (r->from != r->to && r->e < V1_ANIM_T_MS);
-    if (!r->measure) {
-        if (r->partial) {
-            render_home_partial(r->from, r->to, r->e, s_battery_pct);
-        } else {
-            render_home(r->from, r->to, r->e, s_battery_pct);
+    if (r->select) {
+        if (!s_sel_seg_open) {
+            select_seg_open();
         }
-        return;
-    }
-    if (anim) {
-        /* AC-08 anim_min: before render_home() of each intermediate frame */
         uint32_t h = (uint32_t)esp_get_free_heap_size();
-        if (h < s_heap_anim_min) {
-            s_heap_anim_min = h;
+        if (h < s_sel_min) {
+            s_sel_min = h;
         }
     }
     int64_t t0 = esp_timer_get_time();
     if (r->partial) {
-        render_home_partial(r->from, r->to, r->e, s_battery_pct);
+        render_home_grid_partial(r->sel, r->avail, s_battery_pct);
     } else {
-        render_home(r->from, r->to, r->e, s_battery_pct);
+        render_home_grid(r->sel, r->avail, s_battery_pct);
     }
     int64_t t1 = esp_timer_get_time();
-    if (!anim && s_anim_window) {
-        /* AC-08 after_anim: terminal frame returned, before any log line */
-        s_heap_after_anim = (uint32_t)esp_get_free_heap_size();
+    if (r->measure) {
+        ESP_LOGI(TAG, "perf: frame kind=home ms=%u",
+                 (unsigned)perf_us_to_ms(t1 - t0));
     }
-    perf_frame_home(r->from, r->to, r->e, perf_us_to_ms(t1 - t0), r->t_ms);
+    if (r->select) {
+        s_sel_n++;
+        if (s_sel_n >= SELECT_SEG_N) {
+            /* AC-14 terminal lines: sampled after the 30th selection frame,
+             * before any other log line */
+            ESP_LOGI(TAG, "heap: stage=select_min free=%u",
+                     (unsigned)s_sel_min);
+            ESP_LOGI(TAG, "heap: stage=after_select free=%u",
+                     (unsigned)esp_get_free_heap_size());
+            select_seg_open();        /* next 30-selection segment opens now */
+        }
+    }
 }
 #else
-/* debug variant: no perf/heap lines; partial path still used (AC-17 ②) */
-static void render_home_batt(const ch_render_t *r)
+/* debug variant: no perf/heap lines; the partial path is still used */
+static void render_home_grid_batt(const ch_render_t *r)
 {
     if (r->partial) {
-        render_home_partial(r->from, r->to, r->e, s_battery_pct);
+        render_home_grid_partial(r->sel, r->avail, s_battery_pct);
     } else {
-        render_home(r->from, r->to, r->e, s_battery_pct);
+        render_home_grid(r->sel, r->avail, s_battery_pct);
     }
 }
 #endif /* !CONFIG_MOCHI_DEBUG_DUMP */
@@ -300,8 +280,8 @@ static void apply_out(const ch_out_t *out)
         }
     }
     switch (out->render.kind) {
-    case CH_RENDER_HOME:
-        render_home_batt(&out->render);
+    case CH_RENDER_HOME_GRID:
+        render_home_grid_batt(&out->render);
         break;
     case CH_RENDER_FACE_CARD:
         render_face_card();
@@ -395,67 +375,82 @@ static uint8_t key_script_inject(ch_event_t *evs, uint8_t n, uint32_t t_ms)
 /* ------------------- debug variant: capture scenes (§7.5-1) ------------- */
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
-/* WIFISET-V1 §3 manifest scene_order (29 scenes: 11 static + 18 animation).
- * The boot frame (scene 1 of the dump, compared against ws_home_face like
- * RAK-4's v11_boot_home) was already closed before this table runs.
- * Static: 3 settled Home frames + 8 WiFi Setting scenes; animation: the 6
- * directed 3-card transitions (0->1, 1->2, 2->0, 1->0, 2->1, 0->2) x
- * e = 45/90/135.  Every animation scene is the full `from` frame followed
- * by the band-compose partial frame (same self-contained pattern as RAK-4).
- * The WiFi scenes use the fixed golden parameter set (wifiset_golden.h) so
- * the device dump and the host golden match pixel for pixel. */
+/* CARDHOME-V1.2 capture scene list (host golden: mocks-v12 / manifest v12).
+ * The boot frame (scene 1 of the dump) was already closed before this table
+ * runs and is compared against the boot HOME_GRID golden like RAK-4's
+ * v11_boot_home.  HOME_GRID scenes use the fixed golden parameter set
+ * (wifiset_golden.h battery) and the same available[3] masks as the host
+ * golden: S1/S2/S3 = all available, S5 = sel 1 preparing, S9 = sel 0 with
+ * PokeMCP preparing; then the two card pages and the 8 WiFi Setting scenes
+ * (WIFISET-V1 regression, unchanged).  `v12_home_off` is not a rendered
+ * frame (power OFF switches the panel off), so it has no dump scene. */
+#define V12_AVAIL_NO_POKE  (uint8_t)(V12_AVAIL_ALL & ~V12_AVAIL_POKEMCP)
+
 static const struct {
-    uint8_t kind;       /* 0 home full, 3 home anim, 4 wifi scene           */
-    uint8_t from, to;
-    int16_t e;
+    uint8_t kind;       /* 0 HOME_GRID, 1 face card, 2 pokemcp card, 4 wifi */
+    uint8_t sel;
+    uint8_t avail;
     uint8_t wifi_scene;
-} s_ws_scenes[29] = {
-    { 0, 0, 0, 180, 0 },   /* ws_home_face        */
-    { 0, 1, 1, 180, 0 },   /* ws_home_poke        */
-    { 0, 2, 2, 180, 0 },   /* ws_home_wifi        */
-    { 4, 0, 0,   0, WIFI_SCENE_QR },            /* ws_qr             */
-    { 4, 0, 0,   0, WIFI_SCENE_WAIT },          /* ws_wait           */
-    { 4, 0, 0,   0, WIFI_SCENE_JOIN },          /* ws_join           */
-    { 4, 0, 0,   0, WIFI_SCENE_DONE },          /* ws_ok (WF_DONE)   */
-    { 4, 0, 0,   0, WIFI_SCENE_FAIL_PASS },     /* ws_fail_pass      */
-    { 4, 0, 0,   0, WIFI_SCENE_FAIL_NOTFOUND }, /* ws_fail_notfound  */
-    { 4, 0, 0,   0, WIFI_SCENE_FAIL_OTHER },    /* ws_fail_other     */
-    { 4, 0, 0,   0, WIFI_SCENE_TIMEOUT },       /* ws_timeout        */
-    { 3, 0, 1,  45, 0 }, { 3, 0, 1,  90, 0 }, { 3, 0, 1, 135, 0 },
-    { 3, 1, 2,  45, 0 }, { 3, 1, 2,  90, 0 }, { 3, 1, 2, 135, 0 },
-    { 3, 2, 0,  45, 0 }, { 3, 2, 0,  90, 0 }, { 3, 2, 0, 135, 0 },
-    { 3, 1, 0,  45, 0 }, { 3, 1, 0,  90, 0 }, { 3, 1, 0, 135, 0 },
-    { 3, 2, 1,  45, 0 }, { 3, 2, 1,  90, 0 }, { 3, 2, 1, 135, 0 },
-    { 3, 0, 2,  45, 0 }, { 3, 0, 2,  90, 0 }, { 3, 0, 2, 135, 0 },
+} s_v12_scenes[15] = {
+    { 0, 0, V12_AVAIL_ALL,   0 },   /* v12_home_face (S1)          */
+    { 0, 1, V12_AVAIL_ALL,   0 },   /* v12_home_pokemcp (S2)       */
+    { 0, 2, V12_AVAIL_ALL,   0 },   /* v12_home_wifi (S3)          */
+    { 0, 1, V12_AVAIL_NO_POKE, 0 }, /* v12_home_poke_preparing (S5)*/
+    { 0, 0, V12_AVAIL_NO_POKE, 0 }, /* v12_home_poke_preparing_unselected (S9) */
+    { 1, 0, V12_AVAIL_ALL,   0 },   /* v12_entered_face (S8)       */
+    { 2, 0, V12_AVAIL_ALL,   0 },   /* v12_entered_pokemcp         */
+    { 4, 0, 0, WIFI_SCENE_QR },            /* ws_qr            */
+    { 4, 0, 0, WIFI_SCENE_WAIT },          /* ws_wait          */
+    { 4, 0, 0, WIFI_SCENE_JOIN },          /* ws_join          */
+    { 4, 0, 0, WIFI_SCENE_DONE },          /* ws_ok (WF_DONE)  */
+    { 4, 0, 0, WIFI_SCENE_FAIL_PASS },     /* ws_fail_pass     */
+    { 4, 0, 0, WIFI_SCENE_FAIL_NOTFOUND }, /* ws_fail_notfound */
+    { 4, 0, 0, WIFI_SCENE_FAIL_OTHER },    /* ws_fail_other    */
+    { 4, 0, 0, WIFI_SCENE_TIMEOUT },       /* ws_timeout       */
 };
 
-static void capture_wifiset_scenes(void)
+static void capture_v12_scenes(void)
 {
-    for (int i = 0; i < 29; i++) {
-        uint8_t kind = s_ws_scenes[i].kind;
-        uint8_t from = s_ws_scenes[i].from;
-        uint8_t to = s_ws_scenes[i].to;
-        int16_t e = s_ws_scenes[i].e;
-        if (kind == 0) {
-            render_home(from, to, e, s_battery_pct);
-        } else if (kind == 4) {
+    for (int i = 0; i < 15; i++) {
+        switch (s_v12_scenes[i].kind) {
+        case 0:
+            render_home_grid(s_v12_scenes[i].sel, s_v12_scenes[i].avail,
+                             WIFISET_GOLDEN_BATTERY);
+            break;
+        case 1:
+            render_face_card();
+            break;
+        case 2:
+            render_pokemcp_card();
+            break;
+        default: {
             wifi_view_t v;
-            v.scene = (wifi_scene_t)s_ws_scenes[i].wifi_scene;
+            v.scene = (wifi_scene_t)s_v12_scenes[i].wifi_scene;
             v.ap_ssid = WIFISET_GOLDEN_AP_SSID;
             v.ap_pass = WIFISET_GOLDEN_AP_PASS;
             v.ssid = WIFISET_GOLDEN_SSID;
             v.ip = WIFISET_GOLDEN_IP;
             render_wifi(&v);
-        } else {
-            /* self-contained animation scene: settled `from` frame in
-             * full, then the band-compose partial frame `e` */
-            render_home(from, from, V1_ANIM_T_MS, s_battery_pct);
-            render_home_partial(from, to, e, s_battery_pct);
+            break;
+        }
         }
         capture_end_scene();
     }
 }
 #endif /* CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT */
+
+/* SPEC v1.2 §11 R2: available[3] source.  Release build: all three cards
+ * are available (Face, the PokeMCP placeholder page, WiFi Setting).  The
+ * preparing states S5/S9 come from the debug fault gate that clears the
+ * PokeMCP bit (CONFIG_MOCHI_FAULT_CARD_DISABLE_MASK, default 0). */
+static uint8_t card_avail_mask(void)
+{
+    uint8_t mask = V12_AVAIL_ALL;
+#ifdef CONFIG_MOCHI_FAULT_CARD_DISABLE_MASK
+    mask = (uint8_t)(mask & ~(uint8_t)CONFIG_MOCHI_FAULT_CARD_DISABLE_MASK);
+#endif
+    return mask;
+}
 
 /* ------------------------------ app task -------------------------------- */
 
@@ -505,18 +500,8 @@ static void app_task(void *arg)
         wifiset_apply_acts(&s_wf, now);
         wifiset_poll(&s_wf, now);
         wifiset_apply_acts(&s_wf, now);
-#if !CONFIG_MOCHI_DEBUG_DUMP
-        if (s_ctx.state == CH_ST_HOME_ANIM && !s_anim_window) {
-            /* AC-08 before_switch: sampled when the window opens, in the
-             * same BLE state as the animation; anim_min starts here and
-             * only the 3 intermediate frames may lower it. */
-            s_heap_before_switch = (uint32_t)esp_get_free_heap_size();
-            s_heap_anim_min = s_heap_before_switch;
-            s_anim_window = true;
-        }
-#endif
         apply_out(&out);
-        if (s_ctx.state == CH_ST_CARD_WIFI && wf_take_dirty(&s_wf)) {
+        if (s_ctx.state == CH_ST_CARD_WIFISET && wf_take_dirty(&s_wf)) {
             wifiset_paint(&s_wf);
         }
 
@@ -531,13 +516,10 @@ static void app_task(void *arg)
             uint8_t b = bsp_battery_pct();
             if (b != s_battery_pct) {
                 s_battery_pct = b;
-                if (s_ctx.state == CH_ST_HOME_FACE ||
-                    s_ctx.state == CH_ST_HOME_POKEMCP ||
-                    s_ctx.state == CH_ST_HOME_WIFISET) {
+                if (s_ctx.state == CH_ST_HOME_GRID) {
                     /* battery redraw: render only, never a measured frame
-                     * (SPEC §7.4: no perf line); full frame (§7.8 ④) */
-                    render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS,
-                                s_battery_pct);
+                     * (AC-14: no perf line); full frame */
+                    render_home_grid(s_ctx.sel, s_ctx.avail, s_battery_pct);
                 }
             }
         }
@@ -638,23 +620,25 @@ void app_main(void)
     ch_io_t io = { sm_log, NULL, sm_save_last_card, NULL };
     ch_init(&s_ctx, &io);
     s_ctx.wf = &s_wf;
+    ch_set_available(&s_ctx, card_avail_mask());
     uint8_t sel = 0;
     ch_restore_t reason = read_last_card(&sel);
     ch_out_t boot_out;
     ch_boot(&s_ctx, reason, sel, now_ms(), &boot_out);
-    apply_out(&boot_out);            /* first Home render = v1_boot_home */
+    apply_out(&boot_out);            /* boot HOME_GRID frame (v12_home_*) */
 #if !CONFIG_MOCHI_DEBUG_DUMP
-    /* SPEC §7.4: both heap lines after the boot first HOME frame (pre first) */
+    /* AC-14 boot order: perf -> pre_ui -> post_ui -> before_select */
     ESP_LOGI(TAG, "heap: stage=pre_ui free=%u", (unsigned)s_heap_pre_ui);
     ESP_LOGI(TAG, "heap: stage=post_ui free=%u", (unsigned)s_heap_post_ui);
+    select_seg_open();               /* first 30-selection segment opens */
 #endif
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
     capture_end_scene();             /* close the boot home frame */
-    capture_wifiset_scenes();        /* 29 scenes in manifest scene_order */
+    capture_v12_scenes();            /* 15 scenes (spec v1.2 manifest)     */
     capture_disarm();
     /* the console dump is done; show the real screen again */
-    render_home(s_ctx.sel, s_ctx.sel, V1_ANIM_T_MS, s_battery_pct);
+    render_home_grid(s_ctx.sel, s_ctx.avail, s_battery_pct);
 #endif
 
     if (xTaskCreate(app_task, "mochi_app", 4096, NULL, 5, NULL) != pdPASS) {

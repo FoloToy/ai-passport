@@ -72,6 +72,16 @@ menu "Mochi companion app"
             bool "other: inject an out-of-table reason (-> ws_fail_other)"
     endchoice
 
+    config MOCHI_FAULT_CARD_DISABLE_MASK
+        int "CARDHOME v1.2 available[3] mask to clear (bit0 Face, bit1 PokeMCP, bit2 WiFi)"
+        range 0 7
+        default 0
+        help
+            SPEC v1.2 §11 R2 / AC-05: the release build keeps all three
+            cards available (mask 0).  Test builds set 2 (PokeMCP) to
+            produce the preparing states S5 / S9 and the
+            `ui: home blocked sel=1` path on device.
+
     config MOCHI_KEY_SCRIPT_ENABLE
         bool "Inject a compile-time key script into the app input (debug)"
         depends on MOCHI_DEBUG_DUMP
