@@ -220,15 +220,21 @@ static void check_wifi_scenes(void)
         }
     }
     expect(mod_bad == 0, "symbol 145x145 at (48,60) s=5 equals the encoder");
-    /* element rows: title 8..30, hint 232..248, pass 254..270, ssid 272..288,
-     * footer 291..307; QR rows carry no text ink outside the box */
-    expect(band_ink(8, 30) > 0, "ws_qr title band has ink");
-    expect(band_ink(232, 248) > 0, "ws_qr hint band has ink");
-    expect(band_ink(254, 270) > 0, "ws_qr pass band has ink");
-    expect(band_ink(272, 288) > 0, "ws_qr ssid band has ink");
-    expect(band_ink(291, 307) > 0, "ws_qr footer band has ink");
-    expect(band_ink(226, 232) == 0 && band_ink(288, 291) == 0,
+    /* element rows: each text line owns the 18-row ink span [y, y+18)
+     * (RAK-38 HOLD 2026-12-31: descenders reach y+17): title 10..27,
+     * hint 232..249, pass 254..271, ssid 272..289, footer 291..308;
+     * QR rows carry no text ink outside the box */
+    expect(band_ink(10, 28) > 0, "ws_qr title band has ink");
+    expect(band_ink(232, 250) > 0, "ws_qr hint band has ink");
+    expect(band_ink(254, 272) > 0, "ws_qr pass band has ink");
+    expect(band_ink(272, 290) > 0, "ws_qr ssid band has ink");
+    expect(band_ink(291, 309) > 0, "ws_qr footer band has ink");
+    expect(band_ink(226, 232) == 0 && band_ink(290, 291) == 0,
            "gap rows between the text bands are background");
+    /* descenders inside the 18-row span (were clipped at y+16):
+     * hint `Q` tail row 248, ssid `p` descender rows 288..289 */
+    expect(band_ink(248, 250) > 0, "ws_qr hint Q descender rows 248..249");
+    expect(band_ink(288, 290) > 0, "ws_qr ssid p descender rows 288..289");
     /* SSID line width <= 240 px (SPEC v0.5.1 U5: else print bare SSID) */
     char ssid_line[64];
     snprintf(ssid_line, sizeof ssid_line, "Wi-Fi %s", WIFISET_GOLDEN_AP_SSID);
@@ -246,7 +252,7 @@ static void check_wifi_scenes(void)
     expect(accent > 30, "pass line is ACCENT");
     /* title/hint/pass/ssid are INK (no SAGE/ACCENT in the hint band) */
     int hint_sage = 0;
-    for (int y = 232; y < 248; y++) {
+    for (int y = 232; y < 250; y++) {
         for (int x = 0; x < W; x++) {
             if (px(x, y) == V1_COL_SAGE) hint_sage++;
         }
@@ -286,7 +292,7 @@ static void check_wifi_scenes(void)
         for (int x = 0; x < W; x++) {
             if (s_wait[y][x] != s_canvas[y][x]) {
                 d_all++;
-                if (y >= 232 && y < 248) {
+                if (y >= 232 && y < 250) {
                     d_hint++;
                 }
             }

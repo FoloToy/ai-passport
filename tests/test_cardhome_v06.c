@@ -373,6 +373,15 @@ static void check_grid_frame(const grid_case_t *c)
         snprintf(msg, sizeof(msg), "%s: panel name ink", c->id);
         expect(count_col(tcol, p->x + 20, p->y + (av ? 14 : 20),
                          p->x + p->w - 20, p->y + (av ? 30 : 36)) > 10, msg);
+        if (av && sel == V1_CARD_WIFI) {
+            /* RAK-38 HOLD 2026-12-31: text clip is the 18-row ink span
+             * [y, y+18); `WiFi Setting` g descender rows y+16/y+17
+             * (226/227) must not be cut (regression: 16-row clip lost it). */
+            snprintf(msg, sizeof(msg),
+                     "%s: panel name g descender rows 226-227", c->id);
+            expect(count_col(tcol, p->x + 20, p->y + 30,
+                             p->x + p->w - 20, p->y + 32) > 0, msg);
+        }
         if (av) {
             snprintf(msg, sizeof(msg), "%s: panel subtitle ink", c->id);
             expect(count_col(tcol, p->x + 20, p->y + 34,
@@ -411,6 +420,13 @@ static void check_grid_frame(const grid_case_t *c)
              c->id);
     int right_sage = count_col(V1_COL_SAGE, 160, 296, 236, 312);
     expect(av ? (right_sage > 10) : (right_sage == 0), msg);
+    /* RAK-38 HOLD 2026-12-31: the 18-row ink span [y, y+18) restores the
+     * `/` descender of `UP/DOWN 切換` at row 312 (was clipped at y+16) and
+     * paints nothing below the span (rows 314..319 stay BG). */
+    snprintf(msg, sizeof(msg), "%s: hint slash descender row 312", c->id);
+    expect(count_col(V1_COL_INK, 8, 312, 130, 313) > 0, msg);
+    snprintf(msg, sizeof(msg), "%s: rows 314..319 stay BG", c->id);
+    expect(count_nonbg(0, 314, W, H) == 0, msg);
 
     /* status row: battery top-left, percentage text from x=46 */
     snprintf(msg, sizeof(msg), "%s: battery outline + pct text", c->id);

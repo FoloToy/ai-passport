@@ -13,8 +13,10 @@
 // draw errors counted (never swallowed).
 //
 // Text goes through font_ui_compose(): each text line clears only its own
-// horizontal window over its 16-row text cell with the flat colour behind
-// it and composes the glyphs of one 8-row band.
+// horizontal window over its 18-row ink span [y, y+18) with the flat colour
+// behind it and composes the glyphs of one 8-row band.  18 = FONT_UI_LINE_H:
+// 18 glyphs ( ) , / ; @ Q [ \ ] g j p q y { | } descend to y+17, so a
+// 16-row clip would cut their tails (RAK-38 golden HOLD 2026-12-31).
 //
 // V0.6 partial redraw (SPEC v0.6 §7.1, AC-13): render_home_grid_partial()
 // recomposes the preview panel (12 strips), the two cells whose selection
@@ -38,6 +40,9 @@ static const char *TAG = "render";
 
 #define BAND_ROWS    8
 #define TEXT_CELL_H  16     /* glyph cell rows y..y+15 (design grid)      */
+#define TEXT_INK_H   FONT_UI_LINE_H  /* 18: glyph ink span y..y+17 — 18 glyphs
+                                        * ( ) , / ; @ Q [ \ ] g j p q y { | }
+                                        * descend to y+17 (was clipped at y+16) */
 #define SCREEN_W     240
 #define SCREEN_H     320
 
@@ -241,10 +246,10 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
     uint16_t wbg = wire_of(bg);
     uint16_t wcol = wire_of(col);
     if (s_strip_rows > 0) {
-        /* strip-compose: clear the text-cell rows and compose inside strip,
-         * clipped to the 16-row text cell like the direct path (v0.5 rule:
-         * a text line never paints outside rows y..y+15). */
-        if (y + TEXT_CELL_H <= s_strip_y0 || y >= s_strip_y0 + s_strip_rows) {
+        /* strip-compose: clear the text ink rows and compose inside strip,
+         * clipped to the 18-row ink span [y, y+18) like the direct path:
+         * glyph descenders ((),/;@Q[\]gjpqy{|}) reach y+17. */
+        if (y + TEXT_INK_H <= s_strip_y0 || y >= s_strip_y0 + s_strip_rows) {
             return;
         }
         int16_t xa = (bx > s_strip_x0) ? bx : s_strip_x0;
@@ -257,7 +262,7 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
         }
         for (int16_t r = 0; r < s_strip_rows; r++) {
             int16_t yy = (int16_t)(s_strip_y0 + r);
-            if (yy < y || yy >= y + TEXT_CELL_H) {
+            if (yy < y || yy >= y + TEXT_INK_H) {
                 continue;
             }
             for (int16_t i = 0; i < (int16_t)(xb - xa); i++) {
@@ -265,9 +270,9 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
             }
         }
         int16_t by0 = (s_strip_y0 > y) ? s_strip_y0 : y;
-        int16_t by1 = (s_strip_y0 + s_strip_rows < y + TEXT_CELL_H)
+        int16_t by1 = (s_strip_y0 + s_strip_rows < y + TEXT_INK_H)
                           ? (int16_t)(s_strip_y0 + s_strip_rows)
-                          : (int16_t)(y + TEXT_CELL_H);
+                          : (int16_t)(y + TEXT_INK_H);
         if (by1 > by0) {
             (void)font_ui_compose(pen, y, s, wcol,
                                   &s_band[(by0 - s_strip_y0) * s_strip_w],
@@ -276,18 +281,19 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
         }
         return;
     }
-    for (int16_t by = (int16_t)(y & ~7); by < y + TEXT_CELL_H;
+    for (int16_t by = (int16_t)(y & ~7); by < y + TEXT_INK_H;
          by = (int16_t)(by + BAND_ROWS)) {
         if (by < 0 || by + BAND_ROWS > SCREEN_H) {
             continue;
         }
-        /* v0.6: flush only the rows of the text cell [y, y+16) that fall
-         * in this 8-row band, so a text line never repaints pixels below
-         * or above its cell (the strip-compose path does the same; partial
-         * == full by construction). */
+        /* v0.6: flush only the rows of the text ink span [y, y+18) that
+         * fall in this 8-row band, so a text line never repaints pixels
+         * above or below its glyphs (the strip-compose path does the same;
+         * partial == full by construction).  18 rows = FONT_UI_LINE_H so
+         * descenders (y+16, y+17) are not cut (RAK-38 HOLD 2026-12-31). */
         int16_t lo = (by < y) ? y : by;
-        int16_t hi = (by + BAND_ROWS > y + TEXT_CELL_H)
-                         ? (int16_t)(y + TEXT_CELL_H)
+        int16_t hi = (by + BAND_ROWS > y + TEXT_INK_H)
+                         ? (int16_t)(y + TEXT_INK_H)
                          : (int16_t)(by + BAND_ROWS);
         if (hi <= lo) {
             continue;
@@ -746,7 +752,7 @@ static void grid_hint_right_paint(bool show)
     int16_t total = font_ui_text_width("OK 開始");
     int16_t x0 = (int16_t)(V06_HINT_RIGHT_X - total - 4);
     int16_t x1 = (int16_t)(V06_HINT_RIGHT_X + 4);
-    fill_rect(x0, V06_HINT_Y, (int16_t)(x1 - x0), TEXT_CELL_H, V1_COL_BG);
+    fill_rect(x0, V06_HINT_Y, (int16_t)(x1 - x0), TEXT_INK_H, V1_COL_BG);
     if (show) {
         text_draw(V06_HINT_RIGHT_X, V06_HINT_Y, "OK 開始", V1_COL_SAGE,
                   ANCHOR_RT, V1_COL_BG);
