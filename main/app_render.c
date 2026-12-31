@@ -1189,7 +1189,7 @@ static void wifi_text(int16_t y, const char *s, uint16_t col)
 static void wifi_qr_paint(const wifi_qr_t *qr)
 {
     const uint16_t wbg = wire_of(V1_COL_BG);
-    const uint16_t wwhite = wire_of(V1_COL_FACE);   /* 0xEF19 white */
+    const uint16_t wwhite = wire_of(V1_COL_FACE);   /* 0xEF9D white */
     const uint16_t wblack = wire_of(V1_COL_BG);     /* 0x0000 black */
     for (int16_t by = WIFI_QR_BOX_Y; by < WIFI_QR_BOX_Y + WIFI_QR_BOX_PX;
          by = (int16_t)(by + BAND_ROWS)) {

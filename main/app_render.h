@@ -1,4 +1,4 @@
-// app_render.h - CARDHOME-V0.6 renderer (SPEC CARDHOME-V0.6 v0.6 rev4):
+// app_render.h - CARDHOME-V0.7 renderer (SPEC CARDHOME-V0.7 rev3; MIDNIGHT):
 // palette, geometry, layout and scene API. Every number mirrors the SPEC /
 // DESIGN so the host tests reference the same constants the renderer draws
 // with.  WIFISET-V1 card scenes (v0.5.3) are unchanged.
@@ -9,16 +9,16 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* ---- palette BONE-GRAPHITE (DESIGN v0.6 §2; logical RGB565) ------------ */
-#define V1_COL_BG     0x0000u   /* #000000 screen background                 */
-#define V1_COL_INK    0xF77Cu   /* #F2EDE1 bone white: text on black, icons  */
-#define V1_COL_FACE   0xEF19u   /* #E8E1CF Face card fill                    */
-#define V1_COL_CLOCK  0xDD28u   /* #D9A441 Clock card fill (v0.6 token)      */
-#define V1_COL_POKE   0x5AEAu   /* #5E5E57 PokeMCP card / page panel         */
-#define V1_COL_ACCENT 0xE1E6u   /* #E03C31 rail pill, focus ring, status dot */
-#define V1_COL_SAGE   0x8C50u   /* #8E8B80 footer hints, WiFi card fill      */
-#define V1_COL_TILE   0x18C3u   /* #1A1A18 pill fill, glyphs on light cards  */
-#define V06_COL_NEW_GREY 0x840Fu /* #85817E preparing cell / panel (token)   */
+/* ---- palette MIDNIGHT (DESIGN v0.7 §2; logical RGB565) ------------------ */
+#define V1_COL_BG     0x0843u   /* #080818 screen background                 */
+#define V1_COL_INK    0xF77Cu   /* #F7EFE7 warm white: text on dark, icons   */
+#define V1_COL_FACE   0xEF9Du   /* #EFF3EF Face card fill                    */
+#define V1_COL_CLOCK  0xDD28u   /* #DEA642 Clock card fill                   */
+#define V1_COL_POKE   0x1927u   /* #182439 PokeMCP card / page panel         */
+#define V1_COL_ACCENT 0xEA68u   /* #EF4D42 rail pill, focus ring, status dot */
+#define V1_COL_SAGE   0xA536u   /* #A5A6B5 footer hints, WiFi card fill      */
+#define V1_COL_TILE   0x10A3u   /* #101418 pill fill, glyphs on light cards  */
+#define V06_COL_NEW_GREY 0x8432u /* #848694 preparing cell / panel (token)   */
 
 /* ---- geometry: CARDHOME-V0.6 HOME_GRID (DESIGN §1) --------------------- */
 #define V06_GRID_X         52

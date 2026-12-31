@@ -172,10 +172,10 @@ static void check_wifi_scenes(void)
     expect(qr_draws == 24, "24 QR bands (rows 40..224)");
     /* white box [28,213)x[40,225) */
     expect(px(28, 40) == V1_COL_FACE && px(212, 224) == V1_COL_FACE,
-           "white box corners are white 0xEF19");
+           "white box corners are COL_FACE 0xEF9D (v0.7)");
     expect(px(27, 40) == V1_COL_BG && px(213, 40) == V1_COL_BG &&
            px(28, 39) == V1_COL_BG && px(28, 225) == V1_COL_BG,
-           "outside the white box is black");
+           "outside the white box is COL_BG 0x0843 (v0.7)");
     /* quiet zone: 4 modules = 20 px all around the symbol */
     int qz_ink = 0;
     for (int y = 40; y < 225; y++) {
@@ -414,12 +414,12 @@ static void check_rak4_pages(void)
         }
     }
     wf_sha256_hex((const uint8_t *)s_canvas, sizeof(s_canvas), hex);
-    expect(strcmp(hex, "c5b014902b0396704e7df15a8b5721a91d1588f6425d5b10b02ffc2063539c7a") == 0,
+    expect(strcmp(hex, "c2f61c3ba7e5d0fcc07510d980a7fb95070860c38e109236b6ce583ce6e9694e") == 0,
            "v11_face_card.raw SHA-256 equals the RAK-4 golden");
     render_pokemcp_card();
     wf_sha256_hex((const uint8_t *)s_canvas, sizeof(s_canvas), hex);
-    expect(strcmp(hex, "9c29d3b5510205d058660acca1191e7a943ebd68ac64bed92887f5640656e290") == 0,
-           "v11_pokemcp_card.raw SHA-256 equals the RAK-4 golden");
+    expect(strcmp(hex, "dd9a5fbff953f343c19be76a3709592787bb82bbb2a91e09662d5fb0da8e0e40") == 0,
+           "v11_pokemcp_card.raw SHA-256 equals the v0.7 refrozen golden");
 }
 
 static bool s_failed_once;

@@ -189,8 +189,16 @@ static void check_layout(void)
            "dot set outer extent [188,227)");
     expect(L.batt.x == 16 && L.batt.y == 15 && L.batt.w == 26 &&
            L.batt.h == 12, "battery outline [16,42)x[15,27)");
-    expect(V06_COL_NEW_GREY == 0x840Fu, "NEW_GREY 0x840F token");
-    expect(V1_COL_CLOCK == 0xDD28u, "COL_CLOCK 0xDD28 token");
+    /* MIDNIGHT palette (DESIGN v0.7 §2): nine tokens, RGB565 (AC-12) */
+    expect(V1_COL_BG == 0x0843u, "COL_BG 0x0843 token (v0.7)");
+    expect(V1_COL_INK == 0xF77Cu, "COL_INK 0xF77C token (v0.7)");
+    expect(V1_COL_FACE == 0xEF9Du, "COL_FACE 0xEF9D token (v0.7)");
+    expect(V1_COL_CLOCK == 0xDD28u, "COL_CLOCK 0xDD28 token (v0.7)");
+    expect(V1_COL_POKE == 0x1927u, "COL_POKE 0x1927 token (v0.7)");
+    expect(V1_COL_ACCENT == 0xEA68u, "COL_ACCENT 0xEA68 token (v0.7)");
+    expect(V1_COL_SAGE == 0xA536u, "COL_SAGE 0xA536 token (v0.7)");
+    expect(V1_COL_TILE == 0x10A3u, "COL_TILE 0x10A3 token (v0.7)");
+    expect(V06_COL_NEW_GREY == 0x8432u, "NEW_GREY 0x8432 token (v0.7)");
     expect(V06_AVAIL_FACE == 1 && V06_AVAIL_CLOCK == 2 &&
            V06_AVAIL_POKEMCP == 4 && V06_AVAIL_WIFI == 8 &&
            V06_AVAIL_ALL == 15, "available mask bits");
@@ -447,9 +455,11 @@ static void check_grid_states(void)
         write_raw(s_cases[i].id);
     }
     /* v06_home_off: power OFF is not a rendered frame (panel off) - the
-     * golden is the 240x320 all-zero frame. */
+     * golden is the 240x320 all-0x0000 frame (v0.7: power layer, NOT
+     * COL_BG 0x0843; AC-12 does not apply). */
     memset(s_canvas, 0, sizeof(s_canvas));
-    expect(count_nonbg(0, 0, W, H) == 0, "v06_home_off all black");
+    expect(count_col(0x0000u, 0, 0, W, H) == W * H,
+           "v06_home_off all 0x0000");
     write_raw("v06_home_off");
 }
 
@@ -642,12 +652,12 @@ static void check_rak4_pages(void)
         }
     }
     wf_sha256_hex((const uint8_t *)s_canvas, sizeof(s_canvas), hex);
-    expect(strcmp(hex, "c5b014902b0396704e7df15a8b5721a91d1588f6425d5b10b02ffc2063539c7a") == 0,
-           "v11_face_card.raw SHA-256 equals the RAK-4 golden (AC-15)");
+    expect(strcmp(hex, "c2f61c3ba7e5d0fcc07510d980a7fb95070860c38e109236b6ce583ce6e9694e") == 0,
+           "v11_face_card.raw SHA-256 equals the v0.7 refrozen golden (AC-15)");
     render_pokemcp_card();
     wf_sha256_hex((const uint8_t *)s_canvas, sizeof(s_canvas), hex);
-    expect(strcmp(hex, "9c29d3b5510205d058660acca1191e7a943ebd68ac64bed92887f5640656e290") == 0,
-           "v11_pokemcp_card.raw SHA-256 equals the RAK-4 golden");
+    expect(strcmp(hex, "dd9a5fbff953f343c19be76a3709592787bb82bbb2a91e09662d5fb0da8e0e40") == 0,
+           "v11_pokemcp_card.raw SHA-256 equals the v0.7 refrozen golden");
 }
 
 /* ------------------------ text metrics (AC-18) -------------------------- */
