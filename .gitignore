@@ -11,3 +11,7 @@ managed_components/
 /.agents/skills/passport-build
 /.agents/skills/passport-device-test
 /.agents/skills/passport-debug
+
+# local variant build dirs (debug dump / clk seam)
+build-dump/
+build-clk/

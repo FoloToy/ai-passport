@@ -1,5 +1,7 @@
-// app_render.c - CARDHOME-V1.2 direct renderer (SPEC v1.2 v0.5) + WIFISET-V1
-// card scenes (WIFISET-V1 v0.5.3).
+// app_render.c - CARDHOME-V0.6 direct renderer (SPEC CARDHOME-V0.6 v0.6):
+// 4-card icon HOME_GRID, CARD_CLOCK page (clock band y 110..166 + battery
+// row), Face / PokeMCP card pages and the WIFISET-V1 scenes (v0.5.3,
+// unchanged).
 //
 // Everything is painted through an injectable render_port (render_port.h):
 // the device port wraps esp_lcd_panel_draw_bitmap, host tests drive the
@@ -10,15 +12,17 @@
 // end coordinates, contiguous w*rows spans, flush_wait before buffer reuse,
 // draw errors counted (never swallowed).
 //
-// Text goes through font_ui_compose(): each text line fills only its own
-// horizontal window with the flat colour behind it, composes the glyphs of
-// one 8-row band and issues one draw per band that got ink.
+// Text goes through font_ui_compose(): each text line clears only its own
+// horizontal window over its 16-row text cell with the flat colour behind
+// it and composes the glyphs of one 8-row band.
 //
-// V1.2 partial redraw (SPEC v1.2 §7.1): render_home_grid_partial() repaints
-// only the preview panel, the two cells whose border changed, the rail dots
-// and (when it follows the selection) the right hint / battery through the
-// same primitives, so the result equals a full frame of the new state.  The
-// 8-row band buffer s_band stays the only frame-sized scratch (3.75 KB).
+// V0.6 partial redraw (SPEC v0.6 §7.1, AC-13): render_home_grid_partial()
+// recomposes the preview panel (12 strips), the two cells whose selection
+// changed (ring bbox 74x74, 10 strips each) and the rail pill (3 strips)
+// through x-clipped 8-row strips (band_begin/band_end), 35 draws /
+// 59,152 B per select, and equals a full frame of the new state pixel for
+// pixel.  The 8-row band buffer s_band stays the only frame-sized scratch
+// (3.75 KB).
 #include "app_render.h"
 
 #include "font_ui.h"
