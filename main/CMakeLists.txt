@@ -3,6 +3,10 @@ set(MOCHI_EXTRA_SRCS "")
 if(CONFIG_MOCHI_DEBUG_DUMP)
     list(APPEND MOCHI_EXTRA_SRCS "capture_port.c" "modp_framing.c")
 endif()
+# v0.6 CARD_CLOCK debug seam (CONFIG_MOCHI_CLK_TEST depends on DEBUG_DUMP)
+if(CONFIG_MOCHI_CLK_TEST)
+    list(APPEND MOCHI_EXTRA_SRCS "clk_seam.c")
+endif()
 
 idf_component_register(
     SRCS "main.c"
@@ -13,6 +17,9 @@ idf_component_register(
          "app_render.c"
          "render_port.c"
          "font_ui.c"
+         "font_clock_56.c"
+         "clk_sm.c"
+         "clk_port.c"
          "cardhome_sm.c"
          "wifi_sm.c"
          "wifi_qr.c"

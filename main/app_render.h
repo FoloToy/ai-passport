@@ -1,7 +1,7 @@
-// app_render.h - CARDHOME-V1.2 + WIFISET-V1 renderer (SPEC v1.2 v0.5 /
-// WIFISET-V1 v0.5.3): palette, geometry, layout and scene API. Every number
-// mirrors the SPEC so the host tests reference the same constants the
-// renderer draws with.
+// app_render.h - CARDHOME-V0.6 renderer (SPEC CARDHOME-V0.6 v0.6 rev4):
+// palette, geometry, layout and scene API. Every number mirrors the SPEC /
+// DESIGN so the host tests reference the same constants the renderer draws
+// with.  WIFISET-V1 card scenes (v0.5.3) are unchanged.
 #ifndef APP_RENDER_H
 #define APP_RENDER_H
 
@@ -9,104 +9,152 @@
 #include <stdbool.h>
 #include <stddef.h>
 
-/* ---- palette BONE-GRAPHITE (SPEC v0.5 §5; logical RGB565) ------------- */
+/* ---- palette BONE-GRAPHITE (DESIGN v0.6 §2; logical RGB565) ------------ */
 #define V1_COL_BG     0x0000u   /* #000000 screen background                 */
 #define V1_COL_INK    0xF77Cu   /* #F2EDE1 bone white: text on black, icons  */
 #define V1_COL_FACE   0xEF19u   /* #E8E1CF Face card fill                    */
+#define V1_COL_CLOCK  0xDD28u   /* #D9A441 Clock card fill (v0.6 token)      */
 #define V1_COL_POKE   0x5AEAu   /* #5E5E57 PokeMCP card / page panel         */
-#define V1_COL_ACCENT 0xE1E6u   /* #E03C31 rail pill (current), Face dot     */
-#define V1_COL_SAGE   0x8C50u   /* #8E8B80 rail dot, footer hints, WiFi card */
-#define V1_COL_TILE   0x18C3u   /* #1A1A18 icon tile; text on the Face card  */
+#define V1_COL_ACCENT 0xE1E6u   /* #E03C31 rail pill, focus ring, status dot */
+#define V1_COL_SAGE   0x8C50u   /* #8E8B80 footer hints, WiFi card fill      */
+#define V1_COL_TILE   0x18C3u   /* #1A1A18 pill fill, glyphs on light cards  */
+#define V06_COL_NEW_GREY 0x840Fu /* #85817E preparing cell / panel (token)   */
 
-/* ---- geometry: CARDHOME-V1.2 HOME_GRID (SPEC v1.2 §7.4, DESIGN §1) ----- */
-#define V12_GRID_X         52
-#define V12_GRID_Y         48
-#define V12_CELL           64   /* cell width and height                      */
-#define V12_CELL_GAP       8    /* horizontal and vertical gutter             */
-#define V12_CELL_STEP      (V12_CELL + V12_CELL_GAP)   /* 72                 */
-#define V12_CELL_R         8
-#define V12_CELL_COUNT     4    /* 2x2; cell 3 = the blank (unselectable) one */
-#define V12_PANEL_X        28
-#define V12_PANEL_Y        196
-#define V12_PANEL_W        184
-#define V12_PANEL_H        96
-#define V12_PANEL_R        8
-#define V12_PILL_X         84   /* `OK 開始` pill [84,156)x[254,278)          */
-#define V12_PILL_Y         254
-#define V12_PILL_W         72
-#define V12_PILL_H         24
-#define V12_PILL_R         8
-#define V12_RAIL_X         184  /* rail pill [184,232)x[12,32)                */
-#define V12_RAIL_Y         12
-#define V12_RAIL_W         48
-#define V12_RAIL_H         20
-#define V12_RAIL_R         10
-#define V12_RAIL_DOT       6    /* dot Ø6, centres x = 195 / 208 / 221        */
-#define V12_RAIL_DOT_X0    192
-#define V12_RAIL_DOT_STEP  13
-#define V12_RAIL_DOT_Y     19
-#define V12_BATT_X         16   /* battery outline [16,42)x[15,27)            */
-#define V12_BATT_Y         15
-#define V12_BATT_W         26
-#define V12_BATT_H         12
-#define V12_BATT_NUB_X     42
-#define V12_BATT_NUB_W     3
-#define V12_BATT_NUB_H     6
-#define V12_BATT_PCT_X     46   /* percentage text starts at x=46, y=14..33   */
-#define V12_BATT_PCT_Y     14
-#define V12_HINT_Y         296  /* bottom hint line y 296..312                */
-#define V12_HINT_LEFT_X    8
-#define V12_HINT_RIGHT_X   232
-#define V12_CELL_LABEL_DY  36   /* short label top inside a cell              */
-#define V12_ICON_DY        18   /* icon centre y offset inside a cell         */
+/* ---- geometry: CARDHOME-V0.6 HOME_GRID (DESIGN §1) --------------------- */
+#define V06_GRID_X         52
+#define V06_GRID_Y         48
+#define V06_CELL           64   /* cell width and height                      */
+#define V06_CELL_GAP       8    /* horizontal and vertical gutter             */
+#define V06_CELL_STEP      (V06_CELL + V06_CELL_GAP)   /* 72                 */
+#define V06_CELL_R         8
+#define V06_CELL_COUNT     4    /* 2x2: Face / Clock / PokeMCP / WiFi Setting */
+#define V06_RING_OUT       5    /* focus ring bbox = cell bbox expanded by 5  */
+#define V06_RING_R         13
+#define V06_RING_W         3
+#define V06_RING_GAP       2    /* BG gap between ring and cell face          */
+#define V06_ICON_DY        20   /* glyph centre y = y0 + 20 (band y0+4..y0+36)*/
+#define V06_LABEL_DY       40   /* short label top inside a cell              */
+#define V06_PANEL_X        28
+#define V06_PANEL_Y        196
+#define V06_PANEL_W        184
+#define V06_PANEL_H        96
+#define V06_PANEL_R        8
+#define V06_PILL_X         84   /* `OK 開始` pill [84,156)x[254,278)          */
+#define V06_PILL_Y         254
+#define V06_PILL_W         72
+#define V06_PILL_H         24
+#define V06_PILL_R         8
+#define V06_RAIL_X         184  /* rail pill [184,232)x[12,32)                */
+#define V06_RAIL_Y         12
+#define V06_RAIL_W         48
+#define V06_RAIL_H         20
+#define V06_RAIL_R         10
+#define V06_RAIL_DOT       6    /* dot Ø6, centres x = 191/202/213/224        */
+#define V06_RAIL_DOT_X0    188  /* left edge of dot 0 (centre 191)            */
+#define V06_RAIL_DOT_STEP  11
+#define V06_RAIL_DOT_Y     19   /* top edge (centre y = 22)                   */
+#define V06_BATT_X         16   /* battery outline [16,42)x[15,27)            */
+#define V06_BATT_Y         15
+#define V06_BATT_W         26
+#define V06_BATT_H         12
+#define V06_BATT_NUB_X     42
+#define V06_BATT_NUB_W     3
+#define V06_BATT_NUB_H     6
+#define V06_BATT_PCT_X     46   /* percentage text starts at x=46, y=14..33   */
+#define V06_BATT_PCT_Y     14
+#define V06_HINT_Y         296  /* bottom hint line y 296..312                */
+#define V06_HINT_LEFT_X    8
+#define V06_HINT_RIGHT_X   232
 
-/* available[3] bit mask (SPEC v1.2 §7.1 / §11 R2) */
-#define V12_AVAIL_FACE     0x01u
-#define V12_AVAIL_POKEMCP  0x02u
-#define V12_AVAIL_WIFI     0x04u
-#define V12_AVAIL_ALL      0x07u
+/* available[4] bit mask (SPEC v0.6 §7.1 / §11 R2) */
+#define V06_AVAIL_FACE     0x01u
+#define V06_AVAIL_CLOCK    0x02u
+#define V06_AVAIL_POKEMCP  0x04u
+#define V06_AVAIL_WIFI     0x08u
+#define V06_AVAIL_ALL      0x0Fu
 
-/* CARDHOME-V1.2 tokens (DESIGN §2; logical RGB565) */
-#define V12_COL_NEW_GREY   0x840Fu  /* #85817E preparing panel / border       */
-#define V12_COL_NEW_BLANK  0x0841u  /* #0B0908 blank cell fill                */
-
-/* ---- WIFISET-V1 card pages (unchanged constants) ----------------------- */
-#define V1_FOOTER_Y        291
+/* card indices (grid order: Face 0, Clock 1, PokeMCP 2, WiFi Setting 3) */
 #define V1_CARD_FACE       0
-#define V1_CARD_POKEMCP    1
-#define V1_CARD_WIFI       2
-#define V1_CARD_N          3
+#define V1_CARD_CLOCK      1
+#define V1_CARD_POKEMCP    2
+#define V1_CARD_WIFI       3
+#define V1_CARD_N          4
+
+/* ---- card page footer (unchanged) --------------------------------------- */
+#define V1_FOOTER_Y        291
 
 typedef struct { int16_t x, y, w, h; } home_rect_t;
 
 typedef struct {
-    home_rect_t cell[V12_CELL_COUNT]; /* 2x2 grid; cell[3] is the blank cell */
+    home_rect_t cell[V06_CELL_COUNT]; /* 2x2 grid, 64x64, gap 8, no blank cell */
     home_rect_t panel;     /* preview panel [28,212)x[196,292)               */
     home_rect_t pill;      /* `OK 開始` pill [84,156)x[254,278)              */
     home_rect_t rail;      /* rail pill [184,232)x[12,32)                    */
-    home_rect_t dot[3];    /* rail dots, index = card                         */
+    home_rect_t dot[V06_CELL_COUNT]; /* rail dots, index = card             */
     home_rect_t batt;      /* battery outline [16,42)x[15,27)                */
 } home_grid_layout_t;
 
-/* SPEC v1.2 §7.4 geometry table (host tests use the same numbers). */
+/* SPEC v0.6 §7.4 geometry table (host tests use the same numbers). */
 void home_grid_layout(home_grid_layout_t *out);
 
 void render_init(void);
-/* CARDHOME-V1.2 HOME_GRID frame (SPEC v1.2 §7.1): status bar + 2x2 icon
- * grid + preview panel + bottom hints.  `sel` = 0 Face / 1 PokeMCP /
- * 2 WiFi Setting; `avail_mask` = V12_AVAIL_* bits. */
+/* CARDHOME-V0.6 HOME_GRID frame (SPEC v0.6 §7.1): status bar + 2x2 filled
+ * icon grid + preview panel + bottom hints.  `sel` = 0 Face / 1 Clock /
+ * 2 PokeMCP / 3 WiFi Setting; `avail_mask` = V06_AVAIL_* bits. */
 void render_home_grid(uint8_t sel, uint8_t avail_mask, uint8_t battery_pct);
-/* Selection repaint (SPEC v1.2 §7.1 "選格只重繪面板與焦點邊框"): repaints
- * the preview panel, the two cells whose border changed, the rail dots and
- * (when it follows the selection) the right hint / battery.  Pixel-identical
- * to render_home_grid() of the new state (host test asserts 0 px diff). */
+/* Selection repaint (SPEC v0.6 §7.1 "選格只重繪面板、舊 sel 格、新 sel 格之
+ * ring 範圍"): recomposes the preview panel, the cells whose selection
+ * changed (ring bbox 74x74) and the rail pill through 8-row x-clipped
+ * strips.  Pixel-identical to render_home_grid() of the new state (host test
+ * asserts 0 px diff). */
 void render_home_grid_partial(uint8_t sel, uint8_t avail_mask,
                               uint8_t battery_pct);
-void render_face_card(void);      /* Face page (RAK-4 bytes unchanged)   */
-void render_pokemcp_card(void);   /* PokeMCP page (RAK-4 bytes unchanged)*/
+void render_face_card(void);      /* Face page (pure expression, AC-15)  */
+void render_pokemcp_card(void);   /* PokeMCP page (unchanged)            */
 void render_colorpage(void);      /* 5-band RGB565 self-test page        */
 
-/* ---- WIFISET-V1 scenes (DESIGN §2 / §3.2-3.6) -------------------------- */
+/* ---- CARD_CLOCK page (SPEC v0.6 AC-16; DESIGN §1.3) -------------------- */
+/* Big clock band y in [110,166) (5 glyph cells h1 30, h2 30, colon 14,
+ * m1 30, m2 30, gap 4), x in [45,195); battery row (text RT x=118,
+ * icon x 124..152) and the crop mask [72,161) x [12,34). */
+#define V06_CLK_CLOCK_X     45
+#define V06_CLK_CLOCK_Y     110
+#define V06_CLK_CLOCK_W     150
+#define V06_CLK_CLOCK_H     56
+#define V06_CLK_CELL_X_H1   45
+#define V06_CLK_CELL_X_H2   79
+#define V06_CLK_CELL_X_COLON 113
+#define V06_CLK_CELL_X_M1   131
+#define V06_CLK_CELL_X_M2   165
+#define V06_CLK_BATT_MASK_X 72   /* crop golden bar: [72,161) x [12,34)     */
+#define V06_CLK_BATT_MASK_Y 12
+#define V06_CLK_BATT_MASK_W 89
+#define V06_CLK_BATT_MASK_H 22
+
+/* Display mapping (AC-16(b)): <0 -> none (-1), 0..100 -> value (0 is legal),
+ * >100 -> 100. The caller passes the raw bsp_battery_soc() value. */
+static inline int face_batt_disp(int soc)
+{
+    if (soc < 0) {
+        return -1;
+    }
+    if (soc > 100) {
+        return 100;
+    }
+    return soc;
+}
+
+/* Full CARD_CLOCK frame: bg, battery row, status dot (218,14), footer
+ * `長按 OK 返回` centred x=120 y=291 and the clock band.  valid=0 -> "--:--";
+ * batt_pct < 0 -> "--%" + empty box. */
+void render_clock_card(int hh, int mm, bool valid, int batt_pct);
+/* Minute flip / sync (AC-16(e) AC-4): redraw ONLY the clock band, 7 strips
+ * of 150x8 clipped to x in [45,195) y in [110,166). */
+void render_clock_band(int hh, int mm, bool valid);
+/* Battery row only: 3 x-clipped strips inside [72,161) x [12,34). */
+void render_clock_batt(int batt_pct);
+
+/* ---- WIFISET-V1 scenes (DESIGN §2 / §3.2-3.6, unchanged) ---------------- */
 typedef enum {
     WIFI_SCENE_NONE = -1,     /* no repaint                                     */
     WIFI_SCENE_QR = 0,        /* ws_qr: WF_AP                                   */

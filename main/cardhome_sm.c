@@ -1,5 +1,5 @@
-/* cardhome_sm.c - CARDHOME-V1.2 pure-logic UI state machine (SPEC v1.2 v0.5).
- * See cardhome_sm.h for the contract summary. */
+/* cardhome_sm.c - CARDHOME-V0.6 pure-logic UI state machine
+ * (SPEC CARDHOME-V0.6 v0.6 rev4).  See cardhome_sm.h for the contract. */
 #include "cardhome_sm.h"
 
 #include <stdarg.h>
@@ -11,6 +11,7 @@ const char *ch_state_name(ch_state_t st)
     switch (st) {
     case CH_ST_HOME_GRID:     return "HOME_GRID";
     case CH_ST_CARD_FACE:     return "CARD_FACE";
+    case CH_ST_CARD_CLOCK:    return "CARD_CLOCK";
     case CH_ST_CARD_POKEMCP:  return "CARD_POKEMCP";
     case CH_ST_CARD_WIFISET:  return "CARD_WIFI";
     }
@@ -60,7 +61,12 @@ static void key_line(ch_ctx_t *c, ch_event_t ev)
 
 static const char *card_name(uint8_t sel)
 {
-    return (sel == 0u) ? "face" : (sel == 1u) ? "pokemcp" : "wifi";
+    switch (sel) {
+    case 0u:  return "face";
+    case 1u:  return "clock";
+    case 2u:  return "pokemcp";
+    default:  return "wifi";
+    }
 }
 
 static bool is_available(const ch_ctx_t *c, uint8_t sel)
@@ -202,7 +208,7 @@ static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out,
         if (c->io.save_last_card != NULL) {
             (void)c->io.save_last_card(c->io.nvs_user, c->sel);
         }
-        if (c->sel == 2u) {
+        if (c->sel == 3u) {
             /* WIFISET-V1: OK on WiFi Setting opens CARD_WIFISET (WF_AP when
              * NVS wifi has no creds, WF_DONE otherwise). */
             c->state = CH_ST_CARD_WIFISET;
@@ -212,9 +218,12 @@ static void handle_home_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out,
             }
             return;
         }
-        if (c->sel == 1u) {
+        if (c->sel == 2u) {
             c->state = CH_ST_CARD_POKEMCP;
             out->render.kind = CH_RENDER_POKEMCP_CARD;
+        } else if (c->sel == 1u) {
+            c->state = CH_ST_CARD_CLOCK;
+            out->render.kind = CH_RENDER_CLOCK_CARD;
         } else {
             c->state = CH_ST_CARD_FACE;
             out->render.kind = CH_RENDER_FACE_CARD;
@@ -247,6 +256,17 @@ static void handle_card_face_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
     c->happy_left_ms = CH_T_HAPPY_MS;
     ch_log(c, "face: happy");
     out->render.kind = CH_RENDER_FACE_CARD;
+}
+
+/* AC-16(g): CARD_CLOCK UP/DOWN/OK short presses are no-ops that print no
+ * ui:/clk: line at all (no `ui: card disabled key=` line either); LONG_OK
+ * returns to HOME_GRID with sel unchanged (AC-08). */
+static void handle_card_clock_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
+{
+    if (ev == CH_EV_LONG_OK) {
+        key_line(c, ev);
+        back_to_home(c, "clock", out);
+    }
 }
 
 static void handle_card_pokemcp_key(ch_ctx_t *c, ch_event_t ev, ch_out_t *out)
@@ -328,6 +348,9 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         case CH_ST_CARD_FACE:
             handle_card_face_key(c, ev, out);
             break;
+        case CH_ST_CARD_CLOCK:
+            handle_card_clock_key(c, ev, out);
+            break;
         case CH_ST_CARD_POKEMCP:
             handle_card_pokemcp_key(c, ev, out);
             break;
@@ -352,9 +375,9 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         }
     }
 
-    /* WIFISET-V1 §6 / AC-11: no DIM and no OFF while the AP is open
+    /* WIFISET-V1 §6 / AC-17: no DIM and no OFF while the AP is open
      * (WF_AP / WF_WAIT / WF_JOIN).  When the suppression ends (AP closed)
-     * the idle timer restarts, so DIM comes 60 s after the AP is off. */
+     * the idle timer restarts, so DIM comes 30 s after the AP is off. */
     bool wf_suppressed = (c->state == CH_ST_CARD_WIFISET) &&
                          wf_power_suppressed(c->wf);
     if (wf_suppressed) {
@@ -366,7 +389,7 @@ void ch_tick(ch_ctx_t *c, const ch_event_t *evs, uint8_t n, uint32_t now_ms,
         c->idle_ms = 0;
     }
 
-    /* idle power layer (60 s DIM / 180 s OFF) */
+    /* idle power layer (AC-17: 30 s DIM / 60 s OFF, global) */
     if (c->power == CH_PWR_ON && c->idle_ms >= CH_T_OFF_MS) {
         c->power = CH_PWR_OFF;
         ch_log(c, "ui: power=off (idle_ms=%u)", (unsigned)c->idle_ms);

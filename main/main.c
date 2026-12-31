@@ -21,6 +21,11 @@
 
 #include "app_render.h"
 #include "cardhome_sm.h"
+#include "clk_sm.h"              /* v0.6 CARD_CLOCK pure state machine     */
+#include "clk_port.h"            /* v0.6 CARD_CLOCK device port            */
+#if CONFIG_MOCHI_CLK_TEST
+#include "clk_seam.h"            /* v0.6 debug seam: clk# console cmds     */
+#endif
 #include "wifi_sm.h"
 #include "wifi_port.h"
 #include "wifiset_golden.h"
@@ -73,6 +78,16 @@ static bool       s_ble_stopped; /* BLE torn down for the WiFi card        */
 static uint8_t    s_battery_pct;
 static uint16_t   s_draw_error_logged;
 
+/* v0.6 CARD_CLOCK: clock state machine + scene bookkeeping.
+ * s_clk_in_clock is true from the enter tick to the leave tick (ui: back or
+ * power=off); s_clk_entering marks the enter paint for the P(enter) line. */
+static clk_ctx_t  s_clk;
+static bool       s_clk_in_clock;
+static bool       s_clk_entering;
+static bool       s_clk_has_creds;
+static char       s_clk_ssid[33];
+static char       s_clk_pass[65];
+
 static uint32_t now_ms(void)
 {
     return (uint32_t)(esp_timer_get_time() / 1000);
@@ -81,6 +96,13 @@ static uint32_t now_ms(void)
 /* ------------------------------ ports ---------------------------------- */
 
 static void sm_log(void *user, const char *line)
+{
+    (void)user;
+    ESP_LOGI(TAG, "%s", line);
+}
+
+/* clk_sm log sink: identical surface (`mochi: clk: ...`). */
+static void clk_log_sink(void *user, const char *line)
 {
     (void)user;
     ESP_LOGI(TAG, "%s", line);
@@ -270,6 +292,139 @@ static void render_home_grid_batt(const ch_render_t *r)
 }
 #endif /* !CONFIG_MOCHI_DEBUG_DUMP */
 
+/* ------------------------- v0.6 CARD_CLOCK loop -------------------------- */
+
+/* Apply the clock state machine's requests: radio actions, the band /
+ * battery redraws, the seam full-frame shot and the paired log lines. */
+static void clk_apply(const clk_out_t *out)
+{
+    if (out->act & CLK_ACT_RADIO_ON) {
+        if (s_clk_has_creds) {
+            clk_port_radio_start(s_clk_ssid, s_clk_pass);
+        }
+    }
+    if (out->act & CLK_ACT_RADIO_STOP) {
+        clk_port_radio_stop();           /* silent: fail teardown / abort */
+    }
+    if (out->ren & CLK_REN_SYNC) {
+        int hh = 0, mm = 0, batt = -1;
+        bool valid = false;
+        clk_sm_display(&s_clk, now_ms(), &hh, &mm, &valid, &batt);
+        uint32_t t0 = now_ms();
+        render_clock_band(hh, mm, valid);
+        uint32_t ms = now_ms() - t0;
+        clk_out_t o2;
+        memset(&o2, 0, sizeof(o2));
+        clk_sm_painted_sync(&s_clk, ms, &o2);
+        clk_port_heap("sync_ok");        /* §5.5: ok line before radio off */
+        if (o2.act & CLK_ACT_RADIO_OFF_LOG) {
+            uint32_t t = now_ms();
+            clk_port_radio_stop();
+            clk_sm_radio_off_done(&s_clk, now_ms() - t);
+            clk_port_heap("radio_off");
+        }
+    }
+    if (out->ren & CLK_REN_FLIP) {
+        int hh = 0, mm = 0, batt = -1;
+        bool valid = false;
+        clk_sm_display(&s_clk, now_ms(), &hh, &mm, &valid, &batt);
+        render_clock_band(hh, mm, valid);        /* seam shift: no log */
+    }
+    if (out->ren & CLK_REN_TICK) {
+        int hh = 0, mm = 0, batt = -1;
+        bool valid = false;
+        clk_sm_display(&s_clk, now_ms(), &hh, &mm, &valid, &batt);
+#if CONFIG_MOCHI_DEBUG_DUMP
+        bool cap = out->flipcap_capture;
+        if (cap) {
+            capture_arm();               /* flipcap: this tick redraw only */
+        }
+#endif
+        render_clock_band(hh, mm, valid);
+#if CONFIG_MOCHI_DEBUG_DUMP
+        if (cap) {
+            capture_end_scene();
+        }
+#endif
+        uint32_t done = now_ms();
+        clk_sm_tick_painted(&s_clk, done, done);
+#if CONFIG_MOCHI_DEBUG_DUMP
+        if (cap) {
+            capture_disarm_quiet();
+        }
+#endif
+    }
+    if (out->ren & CLK_REN_BATT) {
+        render_clock_batt(s_clk.batt_disp);
+    }
+#if CONFIG_MOCHI_DEBUG_DUMP
+    if (out->shot) {                     /* clk# shot: full-frame MODP dump */
+        int hh = 0, mm = 0, batt = -1;
+        bool valid = false;
+        clk_sm_display(&s_clk, now_ms(), &hh, &mm, &valid, &batt);
+        capture_arm();
+        render_clock_card(hh, mm, valid, batt);
+        capture_end_scene();
+        capture_disarm_quiet();
+    }
+#endif
+    if (out->act & CLK_ACT_RADIO_OFF_LOG) {
+        uint32_t t = now_ms();
+        clk_port_radio_stop();           /* no-op when the radio is down */
+        clk_sm_radio_off_done(&s_clk, now_ms() - t);
+        clk_port_heap("radio_off");
+    }
+}
+
+#if CONFIG_MOCHI_CLK_TEST
+/* seam hooks (clk_seam.c drives clk_sm through these) */
+static int clk_seam_gate_cb(void *user)
+{
+    (void)user;
+    if (s_ctx.state != CH_ST_CARD_CLOCK) {
+        return 1;                        /* notclock */
+    }
+    if (s_ctx.power == CH_PWR_DIM) {
+        return 2;                        /* dim */
+    }
+    if (s_ctx.power == CH_PWR_OFF) {
+        return 3;                        /* off */
+    }
+    return 0;
+}
+
+static uint32_t clk_seam_now_cb(void *user)
+{
+    (void)user;
+    return now_ms();
+}
+
+static void clk_seam_log_cb(void *user, const char *line)
+{
+    (void)user;
+    ESP_LOGI(TAG, "%s", line);
+}
+
+static void clk_seam_apply_cb(void *user, const clk_out_t *out)
+{
+    (void)user;
+    clk_apply(out);
+}
+
+static void clk_seam_start(void)
+{
+    clk_seam_io_t io = {
+        .clk = &s_clk,
+        .user = NULL,
+        .gate = clk_seam_gate_cb,
+        .now_ms = clk_seam_now_cb,
+        .log = clk_seam_log_cb,
+        .apply = clk_seam_apply_cb,
+    };
+    clk_seam_bind(&io);
+}
+#endif /* CONFIG_MOCHI_CLK_TEST */
+
 static void apply_out(const ch_out_t *out)
 {
     if (out->power_set) {
@@ -286,6 +441,26 @@ static void apply_out(const ch_out_t *out)
     case CH_RENDER_FACE_CARD:
         render_face_card();
         break;
+    case CH_RENDER_CLOCK_CARD: {
+        /* v0.6 CARD_CLOCK: the inner page draws the big clock band + the
+         * battery row (AC-16); the enter paint also emits P(enter) and the
+         * follow-up line. */
+        int hh = 0, mm = 0, batt = -1;
+        bool valid = false;
+        uint32_t t0 = now_ms();
+        clk_sm_display(&s_clk, t0, &hh, &mm, &valid, &batt);
+        render_clock_card(hh, mm, valid, batt);
+        uint32_t ms = now_ms() - t0;
+        if (s_clk_entering) {
+            s_clk_entering = false;
+            clk_out_t co;
+            memset(&co, 0, sizeof(co));
+            clk_sm_painted_enter(&s_clk, now_ms(), ms, &co);
+            clk_port_heap("enter");      /* §5.5: after the enter frame */
+            clk_apply(&co);
+        }
+        break;
+    }
     case CH_RENDER_POKEMCP_CARD:
         render_pokemcp_card();
         break;
@@ -375,30 +550,37 @@ static uint8_t key_script_inject(ch_event_t *evs, uint8_t n, uint32_t t_ms)
 /* ------------------- debug variant: capture scenes (§7.5-1) ------------- */
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
-/* CARDHOME-V1.2 capture scene list (host golden: mocks-v12 / manifest v12).
+/* CARDHOME-V0.6 capture scene list (host golden: mocks-v06 / manifest v06).
  * The boot frame (scene 1 of the dump) was already closed before this table
- * runs and is compared against the boot HOME_GRID golden like RAK-4's
- * v11_boot_home.  HOME_GRID scenes use the fixed golden parameter set
- * (wifiset_golden.h battery) and the same available[3] masks as the host
- * golden: S1/S2/S3 = all available, S5 = sel 1 preparing, S9 = sel 0 with
- * PokeMCP preparing; then the two card pages and the 8 WiFi Setting scenes
- * (WIFISET-V1 regression, unchanged).  `v12_home_off` is not a rendered
- * frame (power OFF switches the panel off), so it has no dump scene. */
-#define V12_AVAIL_NO_POKE  (uint8_t)(V12_AVAIL_ALL & ~V12_AVAIL_POKEMCP)
+ * runs.  HOME_GRID scenes use the fixed golden parameter set (wifiset_golden.h
+ * battery 98) and the same available[4] masks as the host golden: S1..S4 =
+ * all available (sel 0..3), S5 = sel 2 preparing, S9 = sel 0 with PokeMCP
+ * preparing; then the card pages (Face, the six clk_card_* clock frames,
+ * PokeMCP) and the 8 WiFi Setting scenes (WIFISET-V1 regression, unchanged).
+ * `v06_home_off` is not a rendered frame (power OFF switches the panel off),
+ * so it has no dump scene. */
+#define V06_AVAIL_NO_POKE  (uint8_t)(V06_AVAIL_ALL & ~V06_AVAIL_POKEMCP)
 
 static const struct {
-    uint8_t kind;       /* 0 HOME_GRID, 1 face card, 2 pokemcp card, 4 wifi */
-    uint8_t sel;
-    uint8_t avail;
-    uint8_t wifi_scene;
-} s_v12_scenes[15] = {
-    { 0, 0, V12_AVAIL_ALL,   0 },   /* v12_home_face (S1)          */
-    { 0, 1, V12_AVAIL_ALL,   0 },   /* v12_home_pokemcp (S2)       */
-    { 0, 2, V12_AVAIL_ALL,   0 },   /* v12_home_wifi (S3)          */
-    { 0, 1, V12_AVAIL_NO_POKE, 0 }, /* v12_home_poke_preparing (S5)*/
-    { 0, 0, V12_AVAIL_NO_POKE, 0 }, /* v12_home_poke_preparing_unselected (S9) */
-    { 1, 0, V12_AVAIL_ALL,   0 },   /* v12_entered_face (S8)       */
-    { 2, 0, V12_AVAIL_ALL,   0 },   /* v12_entered_pokemcp         */
+    uint8_t kind;       /* 0 HOME, 1 face, 2 clock, 3 pokemcp, 4 wifi */
+    uint8_t sel;        /* HOME sel; clock hh                          */
+    uint8_t avail;      /* HOME avail; clock mm                        */
+    uint8_t extra;      /* wifi scene; clock: 0 valid, 1 unsync        */
+} s_v06_scenes[] = {
+    { 0, 0, V06_AVAIL_ALL, 0 },        /* v06_home_face (S1)              */
+    { 0, 1, V06_AVAIL_ALL, 0 },        /* v06_home_clock (S2)             */
+    { 0, 2, V06_AVAIL_ALL, 0 },        /* v06_home_pokemcp (S3)           */
+    { 0, 3, V06_AVAIL_ALL, 0 },        /* v06_home_wifi (S4)              */
+    { 0, 2, V06_AVAIL_NO_POKE, 0 },    /* v06_home_poke_preparing (S5)    */
+    { 0, 0, V06_AVAIL_NO_POKE, 0 },    /* v06_home_poke_preparing_unselected (S9) */
+    { 1, 0, V06_AVAIL_ALL, 0 },        /* v06_entered_face (S8)           */
+    { 2, 15, 4, 0 },                   /* clk_card_1504 (70 %)            */
+    { 2, 9, 5, 0 },                    /* clk_card_0905                   */
+    { 2, 10, 0, 0 },                   /* clk_card_1000                   */
+    { 2, 0, 0, 1 },                    /* clk_card_unsync (--:--)         */
+    { 2, 23, 59, 0 },                  /* clk_card_2359                   */
+    { 2, 0, 0, 0 },                    /* clk_card_0000                   */
+    { 3, 0, V06_AVAIL_ALL, 0 },        /* v06_entered_pokemcp             */
     { 4, 0, 0, WIFI_SCENE_QR },            /* ws_qr            */
     { 4, 0, 0, WIFI_SCENE_WAIT },          /* ws_wait          */
     { 4, 0, 0, WIFI_SCENE_JOIN },          /* ws_join          */
@@ -409,23 +591,31 @@ static const struct {
     { 4, 0, 0, WIFI_SCENE_TIMEOUT },       /* ws_timeout       */
 };
 
-static void capture_v12_scenes(void)
+static void capture_v06_scenes(void)
 {
-    for (int i = 0; i < 15; i++) {
-        switch (s_v12_scenes[i].kind) {
+    int n = (int)(sizeof(s_v06_scenes) / sizeof(s_v06_scenes[0]));
+    for (int i = 0; i < n; i++) {
+        switch (s_v06_scenes[i].kind) {
         case 0:
-            render_home_grid(s_v12_scenes[i].sel, s_v12_scenes[i].avail,
+            render_home_grid(s_v06_scenes[i].sel, s_v06_scenes[i].avail,
                              WIFISET_GOLDEN_BATTERY);
             break;
         case 1:
             render_face_card();
             break;
         case 2:
+            /* clk_card_* golden battery: 70 % except 1000 (100 %) */
+            render_clock_card(s_v06_scenes[i].sel, s_v06_scenes[i].avail,
+                              s_v06_scenes[i].extra == 0,
+                              (s_v06_scenes[i].sel == 10 &&
+                               s_v06_scenes[i].avail == 0) ? 100 : 70);
+            break;
+        case 3:
             render_pokemcp_card();
             break;
         default: {
             wifi_view_t v;
-            v.scene = (wifi_scene_t)s_v12_scenes[i].wifi_scene;
+            v.scene = (wifi_scene_t)s_v06_scenes[i].extra;
             v.ap_ssid = WIFISET_GOLDEN_AP_SSID;
             v.ap_pass = WIFISET_GOLDEN_AP_PASS;
             v.ssid = WIFISET_GOLDEN_SSID;
@@ -439,13 +629,13 @@ static void capture_v12_scenes(void)
 }
 #endif /* CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT */
 
-/* SPEC v1.2 §11 R2: available[3] source.  Release build: all three cards
- * are available (Face, the PokeMCP placeholder page, WiFi Setting).  The
- * preparing states S5/S9 come from the debug fault gate that clears the
+/* SPEC v0.6 §11 R2: available[4] source.  Release build: all four cards
+ * are available (Face, Clock, the PokeMCP placeholder page, WiFi Setting).
+ * The preparing states S5/S9 come from the debug fault gate that clears the
  * PokeMCP bit (CONFIG_MOCHI_FAULT_CARD_DISABLE_MASK, default 0). */
 static uint8_t card_avail_mask(void)
 {
-    uint8_t mask = V12_AVAIL_ALL;
+    uint8_t mask = V06_AVAIL_ALL;
 #ifdef CONFIG_MOCHI_FAULT_CARD_DISABLE_MASK
     mask = (uint8_t)(mask & ~(uint8_t)CONFIG_MOCHI_FAULT_CARD_DISABLE_MASK);
 #endif
@@ -500,7 +690,56 @@ static void app_task(void *arg)
         wifiset_apply_acts(&s_wf, now);
         wifiset_poll(&s_wf, now);
         wifiset_apply_acts(&s_wf, now);
+        /* v0.6 CARD_CLOCK: scene boundaries.  Enter = first tick in the
+         * clock page with the screen on; leave = ui: back or OFF.  The
+         * enter decision runs before apply_out so the first frame is
+         * already --:-- or HH:MM. */
+        bool in_clock = (s_ctx.state == CH_ST_CARD_CLOCK &&
+                         s_ctx.power != CH_PWR_OFF);
+        bool clk_left = false;
+        bool clk_left_off = false;
+        if (in_clock && !s_clk_in_clock) {
+            s_clk_in_clock = true;
+            s_clk_has_creds = clk_port_creds(s_clk_ssid, sizeof s_clk_ssid,
+                                             s_clk_pass, sizeof s_clk_pass);
+            clk_sm_enter(&s_clk, now, s_clk_has_creds);
+            clk_sm_batt_enter(&s_clk, now, clk_port_batt_soc());
+            s_clk_entering = true;
+        } else if (!in_clock && s_clk_in_clock) {
+            clk_out_t co;
+            memset(&co, 0, sizeof(co));
+            s_clk_in_clock = false;
+            clk_left = true;
+            clk_left_off = (s_ctx.state == CH_ST_CARD_CLOCK &&
+                            s_ctx.power == CH_PWR_OFF);
+            if (clk_sm_leave_reason(&s_clk, now,
+                                    clk_left_off ? "off" : "home", &co)) {
+                clk_apply(&co);
+            }
+        }
         apply_out(&out);
+        if (clk_left && !clk_left_off) {
+            clk_port_heap("exit");       /* §5.5: leave completed (back) */
+        }
+        if (s_clk_in_clock) {
+            clk_events_t cev;
+            clk_out_t co;
+            memset(&co, 0, sizeof(co));
+            clk_port_poll(&cev);
+            /* Re-read the clock after the paint: apply_out() can take a
+             * whole frame and clk_sm_painted_enter() stamps start_mono with
+             * the POST-paint clock (2026-12-28 RAK-15 device bug: ticking
+             * with the pre-paint `now` wrapped the 15 s guard). */
+            uint32_t cnow = now_ms();
+            clk_sm_tick(&s_clk, cnow, &cev, &co);
+            if (clk_sm_batt_due(&s_clk, cnow)) {
+                clk_sm_batt_feed(&s_clk, cnow, clk_port_batt_soc(), &co);
+            }
+            clk_apply(&co);
+        }
+#if CONFIG_MOCHI_CLK_TEST
+        clk_seam_pump();
+#endif
         if (s_ctx.state == CH_ST_CARD_WIFISET && wf_take_dirty(&s_wf)) {
             wifiset_paint(&s_wf);
         }
@@ -625,7 +864,7 @@ void app_main(void)
     ch_restore_t reason = read_last_card(&sel);
     ch_out_t boot_out;
     ch_boot(&s_ctx, reason, sel, now_ms(), &boot_out);
-    apply_out(&boot_out);            /* boot HOME_GRID frame (v12_home_*) */
+    apply_out(&boot_out);            /* boot HOME_GRID frame (v06_home_*) */
 #if !CONFIG_MOCHI_DEBUG_DUMP
     /* AC-14 boot order: perf -> pre_ui -> post_ui -> before_select */
     ESP_LOGI(TAG, "heap: stage=pre_ui free=%u", (unsigned)s_heap_pre_ui);
@@ -635,10 +874,15 @@ void app_main(void)
 
 #if CONFIG_MOCHI_DEBUG_DUMP && CONFIG_MOCHI_DUMP_ON_BOOT
     capture_end_scene();             /* close the boot home frame */
-    capture_v12_scenes();            /* 15 scenes (spec v1.2 manifest)     */
+    capture_v06_scenes();            /* 22 scenes (v0.6 manifest)          */
     capture_disarm();
     /* the console dump is done; show the real screen again */
     render_home_grid(s_ctx.sel, s_ctx.avail, s_battery_pct);
+#endif
+
+    clk_sm_init(&s_clk, clk_log_sink, NULL);
+#if CONFIG_MOCHI_CLK_TEST
+    clk_seam_start();
 #endif
 
     if (xTaskCreate(app_task, "mochi_app", 4096, NULL, 5, NULL) != pdPASS) {

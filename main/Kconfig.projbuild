@@ -73,14 +73,14 @@ menu "Mochi companion app"
     endchoice
 
     config MOCHI_FAULT_CARD_DISABLE_MASK
-        int "CARDHOME v1.2 available[3] mask to clear (bit0 Face, bit1 PokeMCP, bit2 WiFi)"
-        range 0 7
+        int "CARDHOME v0.6 available[4] mask to clear (bit0 Face, bit1 Clock, bit2 PokeMCP, bit3 WiFi)"
+        range 0 15
         default 0
         help
-            SPEC v1.2 §11 R2 / AC-05: the release build keeps all three
-            cards available (mask 0).  Test builds set 2 (PokeMCP) to
+            SPEC v0.6 §11 R2 / AC-03: the release build keeps all four
+            cards available (mask 0).  Test builds set 4 (PokeMCP) to
             produce the preparing states S5 / S9 and the
-            `ui: home blocked sel=1` path on device.
+            `ui: home blocked sel=2` path on device.
 
     config MOCHI_KEY_SCRIPT_ENABLE
         bool "Inject a compile-time key script into the app input (debug)"
@@ -95,5 +95,15 @@ menu "Mochi companion app"
         string "Key script: ms:EV,ms:EV,... (EV=UP|DOWN|OK|LONG_OK)"
         depends on MOCHI_KEY_SCRIPT_ENABLE
         default "200:DOWN,800:UP,1600:OK,2600:LONG_OK"
+
+    config MOCHI_CLK_TEST
+        bool "CARDHOME v0.6 CARD_CLOCK test seam: clk# serial commands (debug)"
+        depends on MOCHI_DEBUG_DUMP
+        default n
+        help
+            CARD_CLOCK debug seam (SPEC v0.6 AC-16(e) / face-clock-v1 §5.3):
+            five commands on the USB Serial/JTAG console (clk# epoch / batt /
+            shift / flipcap / shot) plus the `clk-seam:` ack lines. The
+            release build must have no clk_seam_* symbol and no "clk#" literal.
 
 endmenu

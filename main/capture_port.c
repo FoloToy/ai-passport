@@ -232,5 +232,25 @@ void capture_disarm(void)
              (unsigned long)s_sent, (unsigned long)s_skipped);
 }
 
+/* v0.6 debug seam (clk# shot / clk# flipcap): re-arm the stream for one
+ * window.  capture_arm() resets the MODP sequence to 0 so the window runs
+ * from its first BAND frame to the END marker; capture_disarm_quiet()
+ * closes it without the boot `capture: boot dump done` log line. */
+void capture_arm(void)
+{
+    s_armed = true;
+    s_seq = 0;
+    s_sent = 0;
+    s_skipped = 0;
+    s_stalls = 0;
+    s_notready = 0;
+    (void)sink_open();
+}
+
+void capture_disarm_quiet(void)
+{
+    s_armed = false;
+}
+
 uint32_t capture_frames_sent(void)     { return s_sent; }
 uint32_t capture_frames_skipped(void)  { return s_skipped; }

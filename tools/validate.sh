@@ -117,20 +117,52 @@ run_static_checks() {
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
             -Itests/render_stubs \
             tests/test_cardhome_v1.c main/app_render.c main/font_ui.c \
+            main/font_clock_56.c \
             main/wifi_sm.c main/wifi_qr.c main/qrcodegen.c \
             -o "${test_dir}/test_cardhome_v1"
         "${test_dir}/test_cardhome_v1"
     fi
-    # CARDHOME-V1.2 HOME_GRID renderer (SPEC v1.2 v0.5 §7.1/§7.4): geometry,
-    # 5 states + palette whitelist, partial == full, 15 capture scenes,
-    # RAK-4 page regression.
-    if [[ -f tests/test_cardhome_v12.c ]]; then
+    # CARDHOME-V0.6 HOME_GRID renderer (SPEC v0.6 §7.1/§7.4): 4-card geometry,
+    # 6 states + palette whitelist, outside ring, partial == full + AC-13
+    # host draw account, 22 capture scenes, RAK-4 page regression.
+    if [[ -f tests/test_cardhome_v06.c ]]; then
         "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
             -Itests/render_stubs \
-            tests/test_cardhome_v12.c main/app_render.c main/font_ui.c \
+            tests/test_cardhome_v06.c main/app_render.c main/font_ui.c \
+            main/font_clock_56.c \
             main/wifi_sm.c main/wifi_qr.c main/qrcodegen.c \
-            -o "${test_dir}/test_cardhome_v12"
-        "${test_dir}/test_cardhome_v12"
+            -o "${test_dir}/test_cardhome_v06"
+        "${test_dir}/test_cardhome_v06"
+    fi
+    # CARDHOME-V0.6 CARD_CLOCK renderer (AC-16): font_clock_56 (12 glyphs /
+    # 1,567 B), clock band y 110..166 + 5 cells, all 1,440 HH:MM strings,
+    # the 7-draw band redraw (16,800 B), the battery crop and its mask.
+    if [[ -f tests/test_clock_card.c && -f main/font_clock_56.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            -Itests/render_stubs \
+            tests/test_clock_card.c main/app_render.c main/font_ui.c \
+            main/font_clock_56.c main/wifi_sm.c main/wifi_qr.c \
+            main/qrcodegen.c -o "${test_dir}/test_clock_card"
+        "${test_dir}/test_clock_card"
+    fi
+    # CARDHOME-V0.6 pure clock logic (clk_sm, carried from face-clock-v1):
+    # timezone math, enter/fresh rules, sync ok/fail/retry/giveup, the seam
+    # clk# epoch x state matrix, shift, battery latch/auto, flipcap, and the
+    # v0.6 AC-17 leave reason=off paths.
+    if [[ -f tests/test_clk_sm.c && -f main/clk_sm.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            tests/test_clk_sm.c main/clk_sm.c main/wifi_sm.c \
+            -o "${test_dir}/test_clk_sm"
+        "${test_dir}/test_clk_sm"
+    fi
+    # CARDHOME-V0.6 debug seam parser (clk# commands, ack format, gate,
+    # notclock / dim / off, matrix integration) - seam compiled on host only.
+    if [[ -f tests/test_clk_seam.c && -f main/clk_seam.c ]]; then
+        "${CC:-cc}" -std=c11 -Wall -Wextra -Werror -Imain \
+            -Itests/clk_seam_stubs -Itests/render_stubs \
+            tests/test_clk_seam.c main/clk_seam.c main/clk_sm.c \
+            main/wifi_sm.c -o "${test_dir}/test_clk_seam"
+        "${test_dir}/test_clk_seam"
     fi
     # WIFISET-V1 pure logic (SPEC v0.5.3): WF_* state machine, keys, timers,
     # password generator, pw_h, QR payload/encoder, reason table, the wf:

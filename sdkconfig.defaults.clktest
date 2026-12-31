@@ -1,0 +1,7 @@
+# RAK-15 FACECLOCK-V1 seam build (debug variant, never release):
+# MODP capture port installed for `clk# shot` / `clk# flipcap`, no boot
+# scene dump (console stays quiet), seam five commands enabled.
+CONFIG_MOCHI_DEBUG_DUMP=y
+CONFIG_MOCHI_DUMP_ON_BOOT=n
+CONFIG_MOCHI_DEBUG_COLORPAGE=n
+CONFIG_MOCHI_CLK_TEST=y

@@ -1,4 +1,5 @@
-/* cardhome_sm.h - CARDHOME-V1.2 pure-logic UI state machine (SPEC v1.2 v0.5).
+/* cardhome_sm.h - CARDHOME-V0.6 pure-logic UI state machine
+ * (SPEC CARDHOME-V0.6 v0.6 rev4 §7.1-§7.3, AC-05..AC-17).
  *
  * Platform-neutral: no ESP-IDF, no LVGL, no rendering. The device loop
  * (main.c) feeds key events + a millisecond clock and applies the returned
@@ -6,23 +7,26 @@
  * the same code with a fake clock, a fake NVS writer and a fake log sink.
  *
  * Contracts implemented here (SPEC v1.2 §4 / §7.1-§7.3):
- *   - HOME_GRID(sel, available[3]): the two-level home (2x2 icon grid +
- *     preview panel).  UP/DOWN wrap 0->1->2->0 / reverse instantly (no
- *     animation window, no NVS write, no radio, no card logic); OK enters
- *     CARD_* only when available[sel] and writes last_card exactly once;
- *     OK on a preparing card (available[sel]=false) is blocked with
- *     `ui: home blocked sel=<n>`; LONG_OK in HOME_GRID is a no-op.
- *   - CARD_FACE / CARD_POKEMCP / CARD_WIFISET: LONG_OK returns to HOME_GRID
- *     with sel unchanged (`ui: back from=... sel=<n>`); card semantics
- *     otherwise unchanged (Face HAPPY 900 ms, PokeMCP placeholder keys,
- *     WiFi Setting WF_* keys).
- *   - idle power layer: 60 s DIM, 180 s OFF.  In HOME_GRID a key at DIM only
- *     restores the light (consumed, `ui: wake sel=<n>`); in CARD_* the key
- *     is applied normally (RAK-1 AC-17).  At OFF any key wakes to HOME_GRID
- *     with sel unchanged (no NVS re-read) and is consumed.
+ *   - HOME_GRID(sel, available[4]): the two-level home (2x2 filled icon
+ *     grid + preview panel).  UP/DOWN wrap 0->1->2->3->0 / reverse
+ *     instantly (no animation window, no NVS write, no radio, no card
+ *     logic); OK enters CARD_* only when available[sel] and writes
+ *     last_card exactly once; OK on a preparing card (available[sel]=false)
+ *     is blocked with `ui: home blocked sel=<n>`; LONG_OK in HOME_GRID is a
+ *     no-op.
+ *   - CARD_FACE / CARD_CLOCK / CARD_POKEMCP / CARD_WIFISET: LONG_OK returns
+ *     to HOME_GRID with sel unchanged (`ui: back from=... sel=<n>`); card
+ *     semantics otherwise unchanged (Face HAPPY 900 ms; CARD_CLOCK short
+ *     presses are silent no-ops, AC-16(g); PokeMCP placeholder keys; WiFi
+ *     Setting WF_* keys).
+ *   - idle power layer (AC-17, RAK-40): 30 s DIM, 60 s OFF.  In HOME_GRID a
+ *     key at DIM only restores the light (consumed, `ui: wake sel=<n>`); in
+ *     CARD_* the key is applied normally and no wake line is printed.  At
+ *     OFF any key wakes to HOME_GRID with sel unchanged (no NVS re-read) and
+ *     is consumed.
  *   - NVS last_card: boot classification (ok/missing/garbage/read_error),
- *     value range 0..2.
- *   - log lines exactly as SPEC v1.2 §7.3 (no TAG prefix here; the device
+ *     value range 0..3.
+ *   - log lines exactly as SPEC v0.6 §7.3 (no TAG prefix here; the device
  *     log callback adds it).
  *
  * Symbol names deliberately avoid the release-ELF forbidden substrings
@@ -37,13 +41,13 @@
 
 #include "wifi_sm.h"      /* WF_* sub-state machine of the WiFi Setting card */
 
-#define CH_T_DIM_MS     60000u   /* idle -> DIM                          */
-#define CH_T_OFF_MS     180000u  /* idle -> OFF                          */
+#define CH_T_DIM_MS     30000u   /* idle -> DIM (AC-17, RAK-40)          */
+#define CH_T_OFF_MS     60000u   /* idle -> OFF (AC-17, RAK-40)          */
 #define CH_T_HAPPY_MS   900u     /* Face page HAPPY burst                */
 #define CH_TICK_MS      50u      /* loop tick                            */
-#define CH_CARD_N       3u       /* Face / PokeMCP / WiFi Setting        */
-#define CH_SEL_MAX      2u       /* last_card value range 0..2           */
-#define CH_AVAIL_ALL    0x07u    /* available[3] = all three cards       */
+#define CH_CARD_N       4u       /* Face / Clock / PokeMCP / WiFi Setting */
+#define CH_SEL_MAX      3u       /* last_card value range 0..3           */
+#define CH_AVAIL_ALL    0x0Fu    /* available[4] = all four cards        */
 
 typedef enum {
     CH_EV_UP = 0,
@@ -55,6 +59,7 @@ typedef enum {
 typedef enum {
     CH_ST_HOME_GRID = 0,
     CH_ST_CARD_FACE,
+    CH_ST_CARD_CLOCK,
     CH_ST_CARD_POKEMCP,
     CH_ST_CARD_WIFISET
 } ch_state_t;
@@ -85,13 +90,14 @@ typedef enum {
     CH_RENDER_NONE = 0,
     CH_RENDER_HOME_GRID,     /* render_home_grid(sel, avail, battery_pct)  */
     CH_RENDER_FACE_CARD,     /* render_face_card()                         */
+    CH_RENDER_CLOCK_CARD,    /* render_clock_card(hh, mm, valid, batt)     */
     CH_RENDER_POKEMCP_CARD   /* render_pokemcp_card()                      */
 } ch_render_kind_t;
 
 typedef struct {
     ch_render_kind_t kind;
-    uint8_t sel;         /* HOME_GRID: selected card 0..2                  */
-    uint8_t avail;       /* HOME_GRID: available[3] bit mask               */
+    uint8_t sel;         /* HOME_GRID: selected card 0..3                  */
+    uint8_t avail;       /* HOME_GRID: available[4] bit mask               */
     /* AC-14 measurement gate: true only for the HOME_GRID frames that may
      * emit a `perf: frame kind=home ms=` line -- boot first frame, every
      * selection frame and the back-to-home frame.  Wake repaints and
@@ -116,8 +122,8 @@ typedef struct {
 typedef struct {
     ch_io_t io;
     ch_state_t state;
-    uint8_t sel;             /* 0 Face, 1 PokeMCP, 2 WiFi Setting          */
-    uint8_t avail;           /* available[3] bit mask (SPEC §11 R2)        */
+    uint8_t sel;             /* 0 Face, 1 Clock, 2 PokeMCP, 3 WiFi Setting */
+    uint8_t avail;           /* available[4] bit mask (SPEC §11 R2)        */
     /* WIFISET-V1: WiFi Setting card sub-state machine (owned by main.c /
      * the host test; NULL in tests that never open the card). */
     wf_ctx_t *wf;
@@ -139,7 +145,7 @@ typedef struct {
     bool power_set;
     ch_power_t power;
     /* WIFISET-V1: set on the tick that opens the WiFi Setting card (OK on
-     * HOME_GRID sel=2) so the runtime does ble_stop + the heap pre sample. */
+     * HOME_GRID sel=3) so the runtime does ble_stop + the heap pre sample. */
     bool wifi_enter;
 } ch_out_t;
 
@@ -152,8 +158,8 @@ ch_restore_t ch_classify_last_card(ch_nvs_res_t res, size_t len, uint8_t value,
 
 void ch_init(ch_ctx_t *c, const ch_io_t *io);
 
-/* SPEC §7.1 / §11 R2: available[3] bit mask (bit0 Face, bit1 PokeMCP,
- * bit2 WiFi Setting).  Default after ch_init() is CH_AVAIL_ALL. */
+/* SPEC §7.1 / §11 R2: available[4] bit mask (bit0 Face, bit1 Clock,
+ * bit2 PokeMCP, bit3 WiFi Setting).  Default after ch_init() is CH_AVAIL_ALL. */
 void ch_set_available(ch_ctx_t *c, uint8_t avail_mask);
 
 /* Boot restore (AC-07): sets sel/state, logs `ui: restored ...`, requests

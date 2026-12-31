@@ -22,6 +22,7 @@
 #include "app_render.h"
 
 #include "font_ui.h"
+#include "font_clock_56.h"
 #include "render_port.h"
 #include "wifi_qr.h"
 
@@ -32,7 +33,7 @@
 static const char *TAG = "render";
 
 #define BAND_ROWS    8
-#define TEXT_CELL_H  16     /* glyph cell rows y..y+15 */
+#define TEXT_CELL_H  16     /* glyph cell rows y..y+15 (design grid)      */
 #define SCREEN_W     240
 #define SCREEN_H     320
 
@@ -40,11 +41,34 @@ static uint16_t s_band[SCREEN_W * BAND_ROWS];   /* 240*8*2 = 3.75 KB */
 static const render_port_t *s_port;             /* mock-injectable surface */
 static uint32_t s_draw_err;                     /* failed draw / flush timeouts */
 
-/* ---- HOME_GRID partial redraw state (SPEC v1.2 §7.1) ------------------- */
-static int16_t s_band_y = -1;                   /* >=0: compose into s_band */
+/* ---- band-compose partial redraw state (SPEC v0.6 §7.1; AC-13) --------- */
+/* Strip-compose target: band_begin(x0, y0, w, rows) makes every primitive
+ * write into s_band (w*rows pixels) instead of drawing; rows == 0 means
+ * direct draw.  Partial repaints compose one x-clipped strip per 8-row band
+ * (panel 184 wide, a cell ring bbox 74 wide, the rail pill 48 wide), so a
+ * select frame costs 35 draws / 59,152 B instead of the v0.5 span-by-span
+ * path (396 draws / 73,632 B). */
+static int16_t s_strip_x0;
+static int16_t s_strip_w;
+static int16_t s_strip_y0;
+static int16_t s_strip_rows;
+
+static void band_begin(int16_t x0, int16_t y0, int16_t w, int16_t rows)
+{
+    s_strip_x0 = x0;
+    s_strip_y0 = y0;
+    s_strip_w = w;
+    s_strip_rows = rows;
+}
+
+static void band_end(void)
+{
+    s_strip_rows = 0;
+}
+
 static struct {
     uint8_t sel;                /* selected card of the painted HOME_GRID   */
-    uint8_t avail;              /* available[3] bit mask of that frame      */
+    uint8_t avail;              /* available[4] bit mask of that frame      */
     uint8_t battery;            /* battery pct of that frame                */
     uint8_t valid;              /* 1: a HOME_GRID frame is on the panel     */
 } s_prev;
@@ -76,16 +100,25 @@ static void fill_rows(int16_t x, int16_t y, int16_t w, int16_t h, uint16_t col)
         return;
     }
     uint16_t wire = wire_of(col);
-    if (s_band_y >= 0) {
-        /* band-compose: write the rows inside the band, no draw yet */
-        int16_t y0 = (y > s_band_y) ? y : s_band_y;
+    if (s_strip_rows > 0) {
+        /* strip-compose: clip to the strip, write rows, no draw yet */
+        int16_t y0 = (y > s_strip_y0) ? y : s_strip_y0;
         int16_t y1 = (int16_t)(y + h);
-        if (y1 > s_band_y + BAND_ROWS) {
-            y1 = (int16_t)(s_band_y + BAND_ROWS);
+        if (y1 > s_strip_y0 + s_strip_rows) {
+            y1 = (int16_t)(s_strip_y0 + s_strip_rows);
+        }
+        int16_t xa = (x > s_strip_x0) ? x : s_strip_x0;
+        int16_t xb = (int16_t)(x + w);
+        if (xb > s_strip_x0 + s_strip_w) {
+            xb = (int16_t)(s_strip_x0 + s_strip_w);
+        }
+        if (xb <= xa || y1 <= y0) {
+            return;
         }
         for (int16_t r = y0; r < y1; r++) {
-            uint16_t *dst = &s_band[(r - s_band_y) * SCREEN_W + x];
-            for (int16_t i = 0; i < w; i++) {
+            uint16_t *dst = &s_band[(r - s_strip_y0) * s_strip_w +
+                                    (xa - s_strip_x0)];
+            for (int16_t i = 0; i < (int16_t)(xb - xa); i++) {
                 dst[i] = wire;
             }
         }
@@ -203,23 +236,56 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
     int16_t bw = (int16_t)(bx1 - bx);
     uint16_t wbg = wire_of(bg);
     uint16_t wcol = wire_of(col);
-    if (s_band_y >= 0) {
-        /* band-compose: only the band this text line touches */
-        if (y + TEXT_CELL_H <= s_band_y || y >= s_band_y + BAND_ROWS) {
+    if (s_strip_rows > 0) {
+        /* strip-compose: clear the text-cell rows and compose inside strip,
+         * clipped to the 16-row text cell like the direct path (v0.5 rule:
+         * a text line never paints outside rows y..y+15). */
+        if (y + TEXT_CELL_H <= s_strip_y0 || y >= s_strip_y0 + s_strip_rows) {
             return;
         }
-        for (int16_t r = 0; r < BAND_ROWS; r++) {
-            for (int16_t i = 0; i < bw; i++) {
-                s_band[r * SCREEN_W + bx + i] = wbg;
+        int16_t xa = (bx > s_strip_x0) ? bx : s_strip_x0;
+        int16_t xb = bx1;
+        if (xb > s_strip_x0 + s_strip_w) {
+            xb = (int16_t)(s_strip_x0 + s_strip_w);
+        }
+        if (xb <= xa) {
+            return;
+        }
+        for (int16_t r = 0; r < s_strip_rows; r++) {
+            int16_t yy = (int16_t)(s_strip_y0 + r);
+            if (yy < y || yy >= y + TEXT_CELL_H) {
+                continue;
+            }
+            for (int16_t i = 0; i < (int16_t)(xb - xa); i++) {
+                s_band[r * s_strip_w + (xa - s_strip_x0) + i] = wbg;
             }
         }
-        (void)font_ui_compose(pen, y, s, wcol, s_band, 0, s_band_y, SCREEN_W,
-                              BAND_ROWS);
+        int16_t by0 = (s_strip_y0 > y) ? s_strip_y0 : y;
+        int16_t by1 = (s_strip_y0 + s_strip_rows < y + TEXT_CELL_H)
+                          ? (int16_t)(s_strip_y0 + s_strip_rows)
+                          : (int16_t)(y + TEXT_CELL_H);
+        if (by1 > by0) {
+            (void)font_ui_compose(pen, y, s, wcol,
+                                  &s_band[(by0 - s_strip_y0) * s_strip_w],
+                                  s_strip_x0, by0, s_strip_w,
+                                  (int16_t)(by1 - by0));
+        }
         return;
     }
     for (int16_t by = (int16_t)(y & ~7); by < y + TEXT_CELL_H;
          by = (int16_t)(by + BAND_ROWS)) {
         if (by < 0 || by + BAND_ROWS > SCREEN_H) {
+            continue;
+        }
+        /* v0.6: flush only the rows of the text cell [y, y+16) that fall
+         * in this 8-row band, so a text line never repaints pixels below
+         * or above its cell (the strip-compose path does the same; partial
+         * == full by construction). */
+        int16_t lo = (by < y) ? y : by;
+        int16_t hi = (by + BAND_ROWS > y + TEXT_CELL_H)
+                         ? (int16_t)(y + TEXT_CELL_H)
+                         : (int16_t)(by + BAND_ROWS);
+        if (hi <= lo) {
             continue;
         }
         for (int16_t i = 0; i < (int16_t)(bw * BAND_ROWS); i++) {
@@ -228,8 +294,8 @@ static void text_draw(int16_t x, int16_t y, const char *s, uint16_t col,
         if (font_ui_compose(pen, y, s, wcol, s_band, bx, by, bw, BAND_ROWS) == 0) {
             continue;
         }
-        if (!s_port->draw(s_port->ctx, bx, by, (int16_t)(bx + bw),
-                          (int16_t)(by + BAND_ROWS), s_band)) {
+        if (!s_port->draw(s_port->ctx, bx, lo, (int16_t)(bx + bw), hi,
+                          &s_band[(lo - by) * bw])) {
             s_draw_err++;
             ESP_LOGE(TAG, "text band (%d,%d %dx%d) draw failed (%lu total)",
                      (int)bx, (int)by, (int)bw, (int)BAND_ROWS,
@@ -452,46 +518,50 @@ static void icon_handheld(int16_t cx, int16_t cy, int size, uint16_t col)
 
 /* ----------------------------- layout (AC-06/08) ------------------------- */
 
-/* ---------------------- CARDHOME-V1.2 HOME_GRID paint -------------------- */
-/* SPEC v1.2 §7.1/§7.4, DESIGN §1-§5: status bar (battery top-left, rail pill
- * right), 2x2 icon grid (fourth cell blank), preview panel under the grid and
- * the bottom hint line.  render_home_grid() paints the whole frame; the
- * selection path (render_home_grid_partial) repaints only the preview panel
- * and the cells whose border changes (+ rail dots and the right hint when
- * they follow the selection) and produces exactly the pixels of a full frame
- * of the new state. */
+/* ---------------------- CARDHOME-V0.6 HOME_GRID paint -------------------- */
+/* SPEC CARDHOME-V0.6 §7.1 / DESIGN §1-§5: status bar (battery top-left,
+ * 4-dot rail pill right), 2x2 filled icon grid (4 cards, no blank cell),
+ * preview panel under the grid and the bottom hint line.  Every cell is
+ * filled with its card colour, carries a 32x32 glyph (3 px strokes, band
+ * [cx-16,cx+16) x [y0+4,y0+36)) and a short label at y0+40; the selected
+ * cell gets an outside ACCENT ring (3 px, bbox expanded by 5, 2 px BG gap).
+ * render_home_grid() paints the whole frame; render_home_grid_partial()
+ * recomposes only the panel, the two cells whose selection changed and the
+ * rail through 8-row x-clipped strips and equals the full frame pixel for
+ * pixel (host test asserts 0 px diff). */
 
-static const uint16_t s_v12_fill[3] = { V1_COL_FACE, V1_COL_POKE,
-                                        V1_COL_SAGE };
-static const char *const s_v12_name[3] = { "Face", "PokeMCP", "WiFi Setting" };
-static const char *const s_v12_short[3] = { "Face", "Poke", "WiFi" };
-static const char *const s_v12_sub[3] = { "待機臉", "手動模式", "掃描配網" };
+static const uint16_t s_v06_fill[4] = { V1_COL_FACE, V1_COL_CLOCK,
+                                        V1_COL_POKE, V1_COL_SAGE };
+static const char *const s_v06_name[4] = { "Face", "Clock", "PokeMCP",
+                                           "WiFi Setting" };
+static const char *const s_v06_short[4] = { "Face", "Clock", "Poke", "WiFi" };
+static const char *const s_v06_sub[4] = { "待機臉", "查看時間", "手動模式",
+                                          "掃描配網" };
 
 void home_grid_layout(home_grid_layout_t *out)
 {
-    for (int i = 0; i < V12_CELL_COUNT; i++) {
-        out->cell[i].x = (int16_t)(V12_GRID_X + (i % 2) * V12_CELL_STEP);
-        out->cell[i].y = (int16_t)(V12_GRID_Y + (i / 2) * V12_CELL_STEP);
-        out->cell[i].w = V12_CELL;
-        out->cell[i].h = V12_CELL;
+    for (int i = 0; i < V06_CELL_COUNT; i++) {
+        out->cell[i].x = (int16_t)(V06_GRID_X + (i % 2) * V06_CELL_STEP);
+        out->cell[i].y = (int16_t)(V06_GRID_Y + (i / 2) * V06_CELL_STEP);
+        out->cell[i].w = V06_CELL;
+        out->cell[i].h = V06_CELL;
     }
-    out->panel = (home_rect_t){ V12_PANEL_X, V12_PANEL_Y, V12_PANEL_W,
-                                V12_PANEL_H };
-    out->pill = (home_rect_t){ V12_PILL_X, V12_PILL_Y, V12_PILL_W, V12_PILL_H };
-    out->rail = (home_rect_t){ V12_RAIL_X, V12_RAIL_Y, V12_RAIL_W, V12_RAIL_H };
-    for (int k = 0; k < 3; k++) {
+    out->panel = (home_rect_t){ V06_PANEL_X, V06_PANEL_Y, V06_PANEL_W,
+                                V06_PANEL_H };
+    out->pill = (home_rect_t){ V06_PILL_X, V06_PILL_Y, V06_PILL_W, V06_PILL_H };
+    out->rail = (home_rect_t){ V06_RAIL_X, V06_RAIL_Y, V06_RAIL_W, V06_RAIL_H };
+    for (int k = 0; k < V06_CELL_COUNT; k++) {
         out->dot[k] = (home_rect_t){
-            (int16_t)(V12_RAIL_DOT_X0 + k * V12_RAIL_DOT_STEP),
-            V12_RAIL_DOT_Y, V12_RAIL_DOT, V12_RAIL_DOT
+            (int16_t)(V06_RAIL_DOT_X0 + k * V06_RAIL_DOT_STEP),
+            V06_RAIL_DOT_Y, V06_RAIL_DOT, V06_RAIL_DOT
         };
     }
-    out->batt = (home_rect_t){ V12_BATT_X, V12_BATT_Y, V12_BATT_W, V12_BATT_H };
+    out->batt = (home_rect_t){ V06_BATT_X, V06_BATT_Y, V06_BATT_W, V06_BATT_H };
 }
 
-/* WiFi Setting glyph (DESIGN §4): INK arcs r = 11/7/3 (stroke 2 px) opening
- * upward inside a +/-45 deg wedge around the vertical, fan origin (cx, cy),
- * plus the Ø4 centre dot. */
-static void v12_arc_up(int16_t cx, int16_t cy, int16_t r, int16_t width,
+/* Upward arc for the WiFi glyph: radius r, stroke `width`, inside the
+ * +/-45 deg wedge around the vertical, fan origin (cx, cy). */
+static void v06_arc_up(int16_t cx, int16_t cy, int16_t r, int16_t width,
                        uint16_t col)
 {
     int16_t ri = (int16_t)(r - width);
@@ -515,36 +585,47 @@ static void v12_arc_up(int16_t cx, int16_t cy, int16_t r, int16_t width,
     }
 }
 
-/* Face glyph (DESIGN §4): INK rounded square 20x20 r4, two BG eye ellipses
- * (4x3) and the BG smile arc (width 10, 20..160 deg). */
-static void v12_icon_face(int16_t cx, int16_t cy)
+/* Face glyph (DESIGN §4): filled rounded square 32x32 r10; two rounded eye
+ * slots and the 15..165 deg smile arc are cut out (hole = cell fill). */
+static void v06_icon_face(int16_t cx, int16_t cy, uint16_t col, uint16_t hole)
 {
-    fill_rr((int16_t)(cx - 10), (int16_t)(cy - 10), 20, 20, 4, V1_COL_INK);
-    fill_ellipse((int16_t)(cx - 6), (int16_t)(cy - 4), 4, 3, V1_COL_BG);
-    fill_ellipse((int16_t)(cx + 2), (int16_t)(cy - 4), 4, 3, V1_COL_BG);
-    fill_arc_sym((int16_t)(cx - 5), cy, 11, 10, 2, 34202, 93969, V1_COL_BG);
+    fill_rr((int16_t)(cx - 16), (int16_t)(cy - 16), 32, 32, 10, col);
+    fill_rr((int16_t)(cx - 9), (int16_t)(cy - 7), 6, 11, 2, hole);
+    fill_rr((int16_t)(cx + 4), (int16_t)(cy - 7), 6, 11, 2, hole);
+    fill_arc_sym((int16_t)(cx - 8), (int16_t)(cy - 2), 17, 15, 3, 25882, 96593,
+                 hole);  /* 15..165 deg */
 }
 
-/* PokeMCP glyph (DESIGN §4, U3 closed): neutral handheld - INK rounded
- * rectangle 20x16 r3 outline 2 px, left D-pad (2x8 + 8x2) at (-6,0), two
- * 2x2 INK buttons at (+5,-3) and (+8,+2). */
-static void v12_icon_poke(int16_t cx, int16_t cy)
+/* Clock glyph (DESIGN §4): 32 px ring stroke 3, hour hand to (0,-10),
+ * minute hand to (+8,0) (3 px wide), centre dot 5x5. */
+static void v06_icon_clock(int16_t cx, int16_t cy, uint16_t col)
 {
-    rr_outline((int16_t)(cx - 10), (int16_t)(cy - 8), 20, 16, 3, 2, V1_COL_INK);
-    fill_rect((int16_t)(cx - 7), (int16_t)(cy - 4), 2, 8, V1_COL_INK);
-    fill_rect((int16_t)(cx - 10), (int16_t)(cy - 1), 8, 2, V1_COL_INK);
-    fill_rect((int16_t)(cx + 4), (int16_t)(cy - 4), 2, 2, V1_COL_INK);
-    fill_rect((int16_t)(cx + 7), (int16_t)(cy + 1), 2, 2, V1_COL_INK);
+    rr_outline((int16_t)(cx - 16), (int16_t)(cy - 16), 32, 32, 16, 3, col);
+    fill_rect((int16_t)(cx - 1), (int16_t)(cy - 10), 3, 11, col);
+    fill_rect(cx, (int16_t)(cy - 1), 9, 3, col);
+    fill_ellipse((int16_t)(cx - 2), (int16_t)(cy - 2), 5, 5, col);
 }
 
-/* WiFi Setting glyph: three arcs + centre dot, fan origin (cx, cy+3). */
-static void v12_icon_wifi(int16_t cx, int16_t cy)
+/* PokeMCP glyph (DESIGN §4): neutral handheld 32x22 r8 outline 3, left
+ * D-pad, two round buttons 5x5 on the right. */
+static void v06_icon_poke(int16_t cx, int16_t cy, uint16_t col)
 {
-    int16_t oy = (int16_t)(cy + 3);
-    v12_arc_up(cx, oy, 11, 2, V1_COL_INK);
-    v12_arc_up(cx, oy, 7, 2, V1_COL_INK);
-    v12_arc_up(cx, oy, 3, 2, V1_COL_INK);
-    fill_ellipse((int16_t)(cx - 2), (int16_t)(cy + 1), 4, 4, V1_COL_INK);
+    rr_outline((int16_t)(cx - 16), (int16_t)(cy - 11), 32, 22, 8, 3, col);
+    fill_rect((int16_t)(cx - 11), (int16_t)(cy - 4), 4, 8, col);
+    fill_rect((int16_t)(cx - 14), (int16_t)(cy - 1), 10, 4, col);
+    fill_ellipse((int16_t)(cx + 7), (int16_t)(cy - 6), 5, 5, col);
+    fill_ellipse((int16_t)(cx + 7), (int16_t)(cy + 1), 5, 5, col);
+}
+
+/* WiFi glyph (DESIGN §4): three upward arcs r 16/10/5 centred (cx, cy+7)
+ * stroke 3 plus the 6x6 centre dot. */
+static void v06_icon_wifi(int16_t cx, int16_t cy, uint16_t col)
+{
+    int16_t oy = (int16_t)(cy + 7);
+    v06_arc_up(cx, oy, 16, 3, col);
+    v06_arc_up(cx, oy, 10, 3, col);
+    v06_arc_up(cx, oy, 5, 3, col);
+    fill_ellipse((int16_t)(cx - 3), (int16_t)(cy + 4), 6, 6, col);
 }
 
 /* Left status: battery icon [16,42)x[15,27) + nub + charge, percentage text
@@ -557,123 +638,120 @@ static void grid_batt_paint(const home_grid_layout_t *L, uint8_t pct)
     }
     char buf[8];
     snprintf(buf, sizeof(buf), "%u%%", (unsigned)pct);
-    text_draw(V12_BATT_PCT_X, V12_BATT_PCT_Y, buf, V1_COL_INK, ANCHOR_LT,
+    text_draw(V06_BATT_PCT_X, V06_BATT_PCT_Y, buf, V1_COL_INK, ANCHOR_LT,
               V1_COL_BG);
     /* clear the icon box (outline + nub) so a shrinking charge bar leaves
      * no residue on the selection / battery-repaint path */
     fill_rect(L->batt.x, L->batt.y,
-              (int16_t)(L->batt.w + V12_BATT_NUB_W + 1), L->batt.h,
+              (int16_t)(L->batt.w + V06_BATT_NUB_W + 1), L->batt.h,
               V1_COL_BG);
     rr_outline(L->batt.x, L->batt.y, L->batt.w, L->batt.h, 3, 2, V1_COL_INK);
-    fill_rect(V12_BATT_NUB_X, (int16_t)(L->batt.y + 3), V12_BATT_NUB_W,
-              V12_BATT_NUB_H, V1_COL_INK);
+    fill_rect(V06_BATT_NUB_X, (int16_t)(L->batt.y + 3), V06_BATT_NUB_W,
+              V06_BATT_NUB_H, V1_COL_INK);
     int iw = (int)((20 * (int)pct + 50) / 100);
-    if (iw < 1) {
-        iw = 1;
+    if (iw > 0) {
+        fill_rect((int16_t)(L->batt.x + 3), (int16_t)(L->batt.y + 3),
+                  (int16_t)iw, 6, V1_COL_INK);
     }
-    fill_rect((int16_t)(L->batt.x + 3), (int16_t)(L->batt.y + 3),
-              (int16_t)iw, 6, V1_COL_INK);
 }
 
-/* Right status: ACCENT rail pill [184,232)x[12,32) with 3 dots; the dot of
- * the selected card is BG, the other two INK (AC-09). */
+/* Right status: ACCENT rail pill [184,232)x[12,32) with 4 dots (centres
+ * 191/202/213/224, Ø6, cy 22); the dot of the selected card is BG, the
+ * other three INK (AC-11). */
 static void grid_rail_paint(const home_grid_layout_t *L, uint8_t sel)
 {
-    fill_rr(L->rail.x, L->rail.y, L->rail.w, L->rail.h, V12_RAIL_R,
+    fill_rr(L->rail.x, L->rail.y, L->rail.w, L->rail.h, V06_RAIL_R,
             V1_COL_ACCENT);
-    for (int k = 0; k < 3; k++) {
+    for (int k = 0; k < V06_CELL_COUNT; k++) {
         fill_ellipse(L->dot[k].x, L->dot[k].y, L->dot[k].w, L->dot[k].h,
                      (k == (int)sel) ? V1_COL_BG : V1_COL_INK);
     }
 }
 
-/* One grid cell: TILE fill, border (ACCENT 3 px when selected, card colour
- * 2 px when available, NEW_GREY 2 px when preparing), icon at (cx, y0+18),
- * short label at y0+36.  Cell 3 is the blank cell (NEW_BLANK + 1 px TILE
- * outline, no icon, no text). */
+/* One grid cell: whole cell filled with the card colour (NEW_GREY when
+ * preparing), r8, no border; 32x32 glyph at (cx, y0+20) + short label at
+ * y0+40 (colour TILE; PokeMCP INK); selected cell adds the outside ACCENT
+ * ring [x0-5,x1+5) x [y0-5,y1+5) r13 3 px. */
 static void grid_cell_paint(const home_grid_layout_t *L, int idx, uint8_t sel,
                             uint8_t avail)
 {
     const home_rect_t *r = &L->cell[idx];
-    if (idx == V12_CELL_COUNT - 1) {
-        fill_rr(r->x, r->y, r->w, r->h, V12_CELL_R, V12_COL_NEW_BLANK);
-        rr_outline(r->x, r->y, r->w, r->h, V12_CELL_R, 1, V1_COL_TILE);
-        return;
-    }
-    fill_rr(r->x, r->y, r->w, r->h, V12_CELL_R, V1_COL_TILE);
-    uint16_t edge;
-    int16_t ew;
-    if (idx == (int)sel) {
-        edge = V1_COL_ACCENT;
-        ew = 3;
-    } else if ((avail & (1u << idx)) != 0u) {
-        edge = s_v12_fill[idx];
-        ew = 2;
-    } else {
-        edge = V12_COL_NEW_GREY;
-        ew = 2;
-    }
-    rr_outline(r->x, r->y, r->w, r->h, V12_CELL_R, ew, edge);
+    bool av = (avail & (1u << idx)) != 0u;
+    uint16_t fill = av ? s_v06_fill[idx] : V06_COL_NEW_GREY;
+    uint16_t glyph = (av && idx == V1_CARD_POKEMCP) ? V1_COL_INK : V1_COL_TILE;
+    fill_rr(r->x, r->y, r->w, r->h, V06_CELL_R, fill);
     int16_t cx = (int16_t)(r->x + r->w / 2);
-    int16_t cy = (int16_t)(r->y + V12_ICON_DY);
-    if (idx == V1_CARD_FACE) {
-        v12_icon_face(cx, cy);
-    } else if (idx == V1_CARD_POKEMCP) {
-        v12_icon_poke(cx, cy);
-    } else {
-        v12_icon_wifi(cx, cy);
+    int16_t cy = (int16_t)(r->y + V06_ICON_DY);
+    switch (idx) {
+    case V1_CARD_FACE:
+        v06_icon_face(cx, cy, glyph, fill);
+        break;
+    case V1_CARD_CLOCK:
+        v06_icon_clock(cx, cy, glyph);
+        break;
+    case V1_CARD_POKEMCP:
+        v06_icon_poke(cx, cy, glyph);
+        break;
+    default:
+        v06_icon_wifi(cx, cy, glyph);
+        break;
     }
-    text_draw(cx, (int16_t)(r->y + V12_CELL_LABEL_DY), s_v12_short[idx],
-              V1_COL_INK, ANCHOR_MT, V1_COL_TILE);
+    text_draw(cx, (int16_t)(r->y + V06_LABEL_DY), s_v06_short[idx], glyph,
+              ANCHOR_MT, fill);
+    if (idx == (int)sel) {
+        rr_outline((int16_t)(r->x - V06_RING_OUT),
+                   (int16_t)(r->y - V06_RING_OUT),
+                   (int16_t)(r->w + 2 * V06_RING_OUT),
+                   (int16_t)(r->h + 2 * V06_RING_OUT), V06_RING_R, V06_RING_W,
+                   V1_COL_ACCENT);
+    }
 }
 
-/* Preview panel [28,212)x[196,292): available card = card colour fill +
- * full name (py0+14) + subtitle (py0+34) + `OK 開始` pill [84,156)x[254,278);
- * preparing = NEW_GREY fill + full name (py0+20) + `準備中` (py0+44), no pill.
- * Text colours: Face / WiFi TILE, PokeMCP INK, preparing TILE. */
+/* Preview panel [28,212)x[196,292): card colour fill (NEW_GREY preparing),
+ * full name + subtitle + `OK 開始` pill [84,156)x[254,278) when available;
+ * NEW_GREY + name (py0+20) + `準備中` (py0+44), no pill, when preparing. */
 static void grid_panel_paint(const home_grid_layout_t *L, uint8_t sel,
                              uint8_t avail)
 {
     const home_rect_t *p = &L->panel;
-    int id = (int)sel;
-    bool av = (avail & (1u << id)) != 0u;
-    uint16_t fill = av ? s_v12_fill[id] : V12_COL_NEW_GREY;
-    uint16_t tcol = (av && id == V1_CARD_POKEMCP) ? V1_COL_INK : V1_COL_TILE;
+    bool av = (avail & (1u << sel)) != 0u;
+    uint16_t fill = av ? s_v06_fill[sel] : V06_COL_NEW_GREY;
+    uint16_t tcol = (av && sel == V1_CARD_POKEMCP) ? V1_COL_INK : V1_COL_TILE;
     int16_t cx = (int16_t)(p->x + p->w / 2);
-    fill_rr(p->x, p->y, p->w, p->h, V12_PANEL_R, fill);
+    fill_rr(p->x, p->y, p->w, p->h, V06_PANEL_R, fill);
     if (av) {
-        text_draw(cx, (int16_t)(p->y + 14), s_v12_name[id], tcol, ANCHOR_MT,
+        text_draw(cx, (int16_t)(p->y + 14), s_v06_name[sel], tcol, ANCHOR_MT,
                   fill);
-        text_draw(cx, (int16_t)(p->y + 34), s_v12_sub[id], tcol, ANCHOR_MT,
+        text_draw(cx, (int16_t)(p->y + 34), s_v06_sub[sel], tcol, ANCHOR_MT,
                   fill);
-        fill_rr(L->pill.x, L->pill.y, L->pill.w, L->pill.h, V12_PILL_R,
+        fill_rr(L->pill.x, L->pill.y, L->pill.w, L->pill.h, V06_PILL_R,
                 V1_COL_TILE);
         text_draw(cx, (int16_t)(L->pill.y + 4), "OK 開始", V1_COL_INK,
                   ANCHOR_MT, V1_COL_TILE);
     } else {
-        text_draw(cx, (int16_t)(p->y + 20), s_v12_name[id], tcol, ANCHOR_MT,
+        text_draw(cx, (int16_t)(p->y + 20), s_v06_name[sel], tcol, ANCHOR_MT,
                   fill);
         text_draw(cx, (int16_t)(p->y + 44), "準備中", tcol, ANCHOR_MT, fill);
     }
 }
 
 /* Right bottom hint `OK 開始` (SAGE) only when the selected card is
- * available; whole text window cleared to BG when it is not (AC-05). */
+ * available; whole text window cleared to BG when it is not (AC-07). */
 static void grid_hint_right_paint(bool show)
 {
     int16_t total = font_ui_text_width("OK 開始");
-    int16_t x0 = (int16_t)(V12_HINT_RIGHT_X - total - 4);
-    int16_t x1 = (int16_t)(V12_HINT_RIGHT_X + 4);
-    fill_rect(x0, V12_HINT_Y, (int16_t)(x1 - x0), TEXT_CELL_H, V1_COL_BG);
+    int16_t x0 = (int16_t)(V06_HINT_RIGHT_X - total - 4);
+    int16_t x1 = (int16_t)(V06_HINT_RIGHT_X + 4);
+    fill_rect(x0, V06_HINT_Y, (int16_t)(x1 - x0), TEXT_CELL_H, V1_COL_BG);
     if (show) {
-        text_draw(V12_HINT_RIGHT_X, V12_HINT_Y, "OK 開始", V1_COL_SAGE,
+        text_draw(V06_HINT_RIGHT_X, V06_HINT_Y, "OK 開始", V1_COL_SAGE,
                   ANCHOR_RT, V1_COL_BG);
     }
 }
 
 static void grid_hints_paint(uint8_t sel, uint8_t avail)
 {
-    text_draw(V12_HINT_LEFT_X, V12_HINT_Y, "UP/DOWN 切換", V1_COL_INK,
+    text_draw(V06_HINT_LEFT_X, V06_HINT_Y, "UP/DOWN 切換", V1_COL_INK,
               ANCHOR_LT, V1_COL_BG);
     grid_hint_right_paint((avail & (1u << sel)) != 0u);
 }
@@ -686,13 +764,14 @@ void render_home_grid(uint8_t sel, uint8_t avail, uint8_t battery_pct)
     if (sel > V1_CARD_WIFI) {
         sel = 0;
     }
+    avail = (uint8_t)(avail & V06_AVAIL_ALL);
     home_grid_layout_t L;
     home_grid_layout(&L);
-    s_band_y = -1;
+    band_end();
     fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
     grid_batt_paint(&L, battery_pct);
     grid_rail_paint(&L, sel);
-    for (int i = 0; i < V12_CELL_COUNT; i++) {
+    for (int i = 0; i < V06_CELL_COUNT; i++) {
         grid_cell_paint(&L, i, sel, avail);
     }
     grid_panel_paint(&L, sel, avail);
@@ -703,6 +782,62 @@ void render_home_grid(uint8_t sel, uint8_t avail, uint8_t battery_pct)
     s_prev.valid = 1;
 }
 
+/* Partial repaint through x-clipped 8-row strips: one draw per band. */
+typedef struct {
+    const home_grid_layout_t *L;
+    int kind;            /* 0 cell, 1 panel, 2 rail */
+    int idx;
+    uint8_t sel;
+    uint8_t avail;
+} strip_job_t;
+
+static void strip_job_paint(void *p)
+{
+    strip_job_t *j = (strip_job_t *)p;
+    if (j->kind == 0) {
+        grid_cell_paint(j->L, j->idx, j->sel, j->avail);
+    } else if (j->kind == 1) {
+        grid_panel_paint(j->L, j->sel, j->avail);
+    } else {
+        grid_rail_paint(j->L, j->sel);
+    }
+}
+
+static void strip_region(int16_t x0, int16_t y0, int16_t w, int16_t h,
+                         void (*paint)(void *), void *ctx)
+{
+    for (int16_t by = y0; by < (int16_t)(y0 + h); by = (int16_t)(by + BAND_ROWS)) {
+        int16_t rows = (int16_t)(y0 + h - by);
+        if (rows > BAND_ROWS) {
+            rows = BAND_ROWS;
+        }
+        band_begin(x0, by, w, rows);
+        fill_rect(x0, by, w, rows, V1_COL_BG);
+        paint(ctx);
+        band_end();
+        if (!s_port->draw(s_port->ctx, x0, by, (int16_t)(x0 + w),
+                          (int16_t)(by + rows), s_band)) {
+            s_draw_err++;
+            ESP_LOGE(TAG, "strip (%d,%d %dx%d) draw failed (%lu total)",
+                     (int)x0, (int)by, (int)w, (int)rows,
+                     (unsigned long)s_draw_err);
+        } else if (!s_port->flush_wait(s_port->ctx, 100)) {
+            s_draw_err++;
+        }
+    }
+}
+
+static void repaint_cell(const home_grid_layout_t *L, int idx, uint8_t sel,
+                         uint8_t avail)
+{
+    const home_rect_t *r = &L->cell[idx];
+    strip_job_t j = { L, 0, idx, sel, avail };
+    strip_region((int16_t)(r->x - V06_RING_OUT),
+                 (int16_t)(r->y - V06_RING_OUT),
+                 (int16_t)(r->w + 2 * V06_RING_OUT),
+                 (int16_t)(r->h + 2 * V06_RING_OUT), strip_job_paint, &j);
+}
+
 void render_home_grid_partial(uint8_t sel, uint8_t avail, uint8_t battery_pct)
 {
     if (s_port == NULL) {
@@ -711,6 +846,7 @@ void render_home_grid_partial(uint8_t sel, uint8_t avail, uint8_t battery_pct)
     if (sel > V1_CARD_WIFI) {
         sel = 0;
     }
+    avail = (uint8_t)(avail & V06_AVAIL_ALL);
     if (!s_prev.valid) {
         render_home_grid(sel, avail, battery_pct);   /* no base frame: full */
         return;
@@ -720,21 +856,34 @@ void render_home_grid_partial(uint8_t sel, uint8_t avail, uint8_t battery_pct)
     uint8_t old_sel = s_prev.sel;
     bool old_av = (s_prev.avail & (1u << old_sel)) != 0u;
     bool new_av = (avail & (1u << sel)) != 0u;
+    band_end();
     if (s_prev.avail != avail) {
-        for (int i = 0; i < V12_CELL_COUNT; i++) {
-            grid_cell_paint(&L, i, sel, avail);
+        /* non-selected cells first, the selected cell (its ring) last: the
+         * 74x74 ring bboxes of diagonal neighbours overlap by 2 px, so the
+         * BG clear of a later strip must not erase the ring. */
+        for (int i = 0; i < V06_CELL_COUNT; i++) {
+            if (i != (int)sel) {
+                repaint_cell(&L, i, sel, avail);
+            }
         }
+        repaint_cell(&L, (int)sel, sel, avail);
     } else if (old_sel != sel) {
-        grid_cell_paint(&L, (int)old_sel, sel, avail);
-        grid_cell_paint(&L, (int)sel, sel, avail);
+        repaint_cell(&L, (int)old_sel, sel, avail);
+        repaint_cell(&L, (int)sel, sel, avail);
     }
     if (old_sel != sel || s_prev.avail != avail) {
-        grid_rail_paint(&L, sel);
+        strip_job_t j = { &L, 2, 0, sel, avail };
+        strip_region(L.rail.x, L.rail.y, L.rail.w, L.rail.h, strip_job_paint,
+                     &j);
         if (old_av != new_av) {
             grid_hint_right_paint(new_av);
         }
     }
-    grid_panel_paint(&L, sel, avail);
+    {
+        strip_job_t j = { &L, 1, 0, sel, avail };
+        strip_region(L.panel.x, L.panel.y, L.panel.w, L.panel.h,
+                     strip_job_paint, &j);
+    }
     if (battery_pct != s_prev.battery) {
         grid_batt_paint(&L, battery_pct);
     }
@@ -776,6 +925,161 @@ void render_pokemcp_card(void)
     text_draw(SCREEN_W / 2, 170, "PokeMCP", V1_COL_INK, ANCHOR_MT, V1_COL_POKE);
     text_draw(SCREEN_W / 2, 198, "準備中", V1_COL_INK, ANCHOR_MT, V1_COL_POKE);
     draw_footer("長按 OK 返回");
+}
+
+/* ====================== CARD_CLOCK page (v0.6 AC-16) ===================== */
+
+/* Battery row (DESIGN §1.3): text "%u%%" / "--%%" ANCHOR_RT at x=118, cell
+ * rows [14,30); icon box 26x12 at (124,15) + nub 3x6 at (150,18); charge
+ * fill round(20*pct) wide from x=127 (0 % = empty), none for unknown. */
+static void clock_batt_paint(int batt_pct)
+{
+    char buf[8];
+    int disp = face_batt_disp(batt_pct);
+    if (disp < 0) {
+        snprintf(buf, sizeof(buf), "--%%");
+    } else {
+        snprintf(buf, sizeof(buf), "%u%%", (unsigned)disp);
+    }
+    text_draw(118, 14, buf, V1_COL_INK, ANCHOR_RT, V1_COL_BG);
+    rr_outline(124, 15, 26, 12, 3, 2, V1_COL_INK);
+    fill_rect(150, 18, 3, 6, V1_COL_INK);
+    if (disp >= 0) {
+        int iw = (20 * disp + 50) / 100;
+        if (iw > 0) {
+            fill_rect(127, 18, (int16_t)iw, 6, V1_COL_INK);
+        }
+    }
+}
+
+/* Blit one 56 px clock glyph at cell origin (cx, cy) into the active strip.
+ * The 12 glyphs come from font_clock_56 (Noto Sans TC Medium 500, 1-bpp). */
+static void clock_glyph_blit(int16_t cx, int16_t cy, char ch)
+{
+    const clock_glyph_t *g = font_clock_56_glyph((uint32_t)(unsigned char)ch);
+    if (g == NULL || s_strip_rows <= 0) {
+        return;
+    }
+    const uint8_t *bits = font_clock_56_bits();
+    uint16_t wire = wire_of(V1_COL_INK);
+    int16_t gx = (int16_t)(cx + g->x0);
+    int16_t gy = (int16_t)(cy + g->y0);
+    for (int16_t r = 0; r < (int16_t)g->h; r++) {
+        int16_t y = (int16_t)(gy + r);
+        if (y < s_strip_y0 || y >= s_strip_y0 + s_strip_rows) {
+            continue;
+        }
+        uint16_t *dst = &s_band[(y - s_strip_y0) * s_strip_w];
+        for (int16_t c = 0; c < (int16_t)g->w; c++) {
+            uint32_t bit = (uint32_t)g->off + (uint32_t)r * (uint32_t)g->w +
+                           (uint32_t)c;
+            if (((bits[bit >> 3] >> (7 - (bit & 7))) & 1u) == 0u) {
+                continue;
+            }
+            int16_t x = (int16_t)(gx + c);
+            if (x < s_strip_x0 || x >= s_strip_x0 + s_strip_w) {
+                continue;
+            }
+            dst[x - s_strip_x0] = wire;
+        }
+    }
+}
+
+/* Compose one 8-row strip (y0..y0+7) of the clock band into s_band:
+ * background clear + the five cells h1 h2 : m1 m2. The caller flushes. */
+static void clock_clock_strip(int16_t y0, int hh, int mm, bool valid)
+{
+    char d[5];
+    if (valid) {
+        d[0] = (char)('0' + (hh / 10) % 10);
+        d[1] = (char)('0' + hh % 10);
+        d[2] = ':';
+        d[3] = (char)('0' + (mm / 10) % 10);
+        d[4] = (char)('0' + mm % 10);
+    } else {
+        d[0] = '-';
+        d[1] = '-';
+        d[2] = ':';
+        d[3] = '-';
+        d[4] = '-';
+    }
+    band_begin(V06_CLK_CLOCK_X, y0, V06_CLK_CLOCK_W, BAND_ROWS);
+    fill_rect(V06_CLK_CLOCK_X, y0, V06_CLK_CLOCK_W, BAND_ROWS, V1_COL_BG);
+    clock_glyph_blit(V06_CLK_CELL_X_H1, V06_CLK_CLOCK_Y, d[0]);
+    clock_glyph_blit(V06_CLK_CELL_X_H2, V06_CLK_CLOCK_Y, d[1]);
+    clock_glyph_blit(V06_CLK_CELL_X_COLON, V06_CLK_CLOCK_Y, d[2]);
+    clock_glyph_blit(V06_CLK_CELL_X_M1, V06_CLK_CLOCK_Y, d[3]);
+    clock_glyph_blit(V06_CLK_CELL_X_M2, V06_CLK_CLOCK_Y, d[4]);
+    band_end();
+    if (!s_port->draw(s_port->ctx, V06_CLK_CLOCK_X, y0,
+                      (int16_t)(V06_CLK_CLOCK_X + V06_CLK_CLOCK_W),
+                      (int16_t)(y0 + BAND_ROWS), s_band)) {
+        s_draw_err++;
+        ESP_LOGE(TAG, "clock band y=%d draw failed (%lu total)", (int)y0,
+                 (unsigned long)s_draw_err);
+    } else if (!s_port->flush_wait(s_port->ctx, 100)) {
+        s_draw_err++;
+    }
+}
+
+/* 7 strips: y = 110,118,...,158 (ends exactly at 166). */
+static void clock_band_draw(int hh, int mm, bool valid)
+{
+    for (int i = 0; i < V06_CLK_CLOCK_H / BAND_ROWS; i++) {
+        clock_clock_strip((int16_t)(V06_CLK_CLOCK_Y + i * BAND_ROWS), hh, mm,
+                          valid);
+    }
+}
+
+void render_clock_band(int hh, int mm, bool valid)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    s_prev.valid = 0;
+    clock_band_draw(hh, mm, valid);
+}
+
+void render_clock_batt(int batt_pct)
+{
+    static const int16_t ys[3] = { 12, 20, 28 };
+    static const int16_t hs[3] = { 8, 8, 6 };
+    if (s_port == NULL) {
+        return;
+    }
+    s_prev.valid = 0;
+    for (int i = 0; i < 3; i++) {
+        band_begin(V06_CLK_BATT_MASK_X, ys[i], V06_CLK_BATT_MASK_W, hs[i]);
+        fill_rect(V06_CLK_BATT_MASK_X, ys[i], V06_CLK_BATT_MASK_W, hs[i],
+                  V1_COL_BG);
+        clock_batt_paint(batt_pct);
+        band_end();
+        if (!s_port->draw(s_port->ctx, V06_CLK_BATT_MASK_X, ys[i],
+                          (int16_t)(V06_CLK_BATT_MASK_X + V06_CLK_BATT_MASK_W),
+                          (int16_t)(ys[i] + hs[i]), s_band)) {
+            s_draw_err++;
+            ESP_LOGE(TAG, "batt strip y=%d draw failed (%lu total)",
+                     (int)ys[i], (unsigned long)s_draw_err);
+        } else if (!s_port->flush_wait(s_port->ctx, 100)) {
+            s_draw_err++;
+        }
+    }
+}
+
+/* Full CARD_CLOCK frame: bg, battery row, status dot, footer and the clock
+ * band; no title, no separator, no face (AC-16(a)(c)(d)). */
+void render_clock_card(int hh, int mm, bool valid, int batt_pct)
+{
+    if (s_port == NULL) {
+        return;
+    }
+    s_prev.valid = 0;
+    band_end();
+    fill_rect(0, 0, SCREEN_W, SCREEN_H, V1_COL_BG);
+    clock_batt_paint(batt_pct);
+    fill_ellipse(218, 14, 8, 8, V1_COL_ACCENT);                  /* status_dot */
+    draw_footer("長按 OK 返回");
+    clock_band_draw(hh, mm, valid);
 }
 
 /* ====================== WIFISET-V1 scenes (v0.5.3) ======================= */

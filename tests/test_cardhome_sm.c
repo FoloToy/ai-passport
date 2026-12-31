@@ -1,5 +1,5 @@
-/* test_cardhome_sm.c - L0 host test for the CARDHOME-V1.2 state machine
- * (SPEC v1.2 v0.5 §4 / §7.1-§7.3, AC-03..AC-08, AC-11, AC-15).
+/* test_cardhome_sm.c - L0 host test for the CARDHOME-V0.6 state machine
+ * (SPEC CARDHOME-V0.6 v0.6 rev4 §7.1-§7.3, AC-05..AC-17).
  * Pure logic: fake clock, fake log sink, fake last_card NVS writer.
  * No ESP-IDF, no renderer. */
 #include <stdbool.h>
@@ -117,9 +117,13 @@ static void test_classify(void)
            sel == 1, "classify ok 1");
     expect(ch_classify_last_card(CH_NVS_OK, 1, 2, &sel) == CH_RESTORE_OK &&
            sel == 2, "classify ok 2");
+    expect(ch_classify_last_card(CH_NVS_OK, 1, 3, &sel) == CH_RESTORE_OK &&
+           sel == 3, "classify ok 3");
     sel = 7;
-    expect(ch_classify_last_card(CH_NVS_OK, 1, 3, &sel) == CH_RESTORE_GARBAGE &&
-           sel == 0, "classify >2 garbage -> sel 0");
+    expect(ch_classify_last_card(CH_NVS_OK, 1, 4, &sel) == CH_RESTORE_GARBAGE &&
+           sel == 0, "classify >3 garbage -> sel 0");
+    expect(ch_classify_last_card(CH_NVS_OK, 1, 255, &sel) ==
+           CH_RESTORE_GARBAGE && sel == 0, "classify 255 garbage -> sel 0");
     expect(ch_classify_last_card(CH_NVS_NOT_FOUND, 0, 0, &sel) ==
            CH_RESTORE_MISSING && sel == 0, "classify missing -> sel 0");
     expect(ch_classify_last_card(CH_NVS_TYPE_MISMATCH, 0, 0, &sel) ==
@@ -130,6 +134,7 @@ static void test_classify(void)
            CH_RESTORE_READ_ERROR && sel == 0, "classify read_error -> sel 0");
     expect(strcmp(ch_state_name(CH_ST_HOME_GRID), "HOME_GRID") == 0 &&
            strcmp(ch_state_name(CH_ST_CARD_FACE), "CARD_FACE") == 0 &&
+           strcmp(ch_state_name(CH_ST_CARD_CLOCK), "CARD_CLOCK") == 0 &&
            strcmp(ch_state_name(CH_ST_CARD_POKEMCP), "CARD_POKEMCP") == 0 &&
            strcmp(ch_state_name(CH_ST_CARD_WIFISET), "CARD_WIFI") == 0,
            "state names");
@@ -146,14 +151,17 @@ static void test_boot(void)
 {
     /* AC-07: 4 restore reasons -> sel + log, state stays HOME_GRID */
     struct { ch_restore_t r; uint8_t v; uint8_t want_sel; const char *suffix; }
-    cs[5] = {
+    cs[8] = {
         { CH_RESTORE_OK, 0, 0, "ui: restored sel=0 (reason=ok)" },
+        { CH_RESTORE_OK, 1, 1, "ui: restored sel=1 (reason=ok)" },
         { CH_RESTORE_OK, 2, 2, "ui: restored sel=2 (reason=ok)" },
+        { CH_RESTORE_OK, 3, 3, "ui: restored sel=3 (reason=ok)" },
         { CH_RESTORE_MISSING, 0, 0, "ui: restored sel=0 (reason=missing)" },
         { CH_RESTORE_GARBAGE, 0, 0, "ui: restored sel=0 (reason=garbage)" },
         { CH_RESTORE_READ_ERROR, 0, 0, "ui: restored sel=0 (reason=read_error)" },
+        { CH_RESTORE_OK, 4, 0, "ui: restored sel=0 (reason=ok)" },
     };
-    for (int i = 0; i < 5; i++) {
+    for (int i = 0; i < 8; i++) {
         make_ctx();
         boot(cs[i].r, cs[i].v, 100);
         expect_log(0, cs[i].suffix, "boot restored log");
@@ -170,11 +178,11 @@ static void test_boot(void)
     }
     /* boot OK with an out-of-range value falls back to sel 0 */
     make_ctx();
-    boot(CH_RESTORE_OK, 3, 100);
+    boot(CH_RESTORE_OK, 4, 100);
     expect(s_ctx.sel == 0 && s_ctx.state == CH_ST_HOME_GRID,
-           "boot ok but value 3 -> sel 0");
+           "boot ok but value 4 -> sel 0");
     /* default available mask */
-    expect(s_ctx.avail == CH_AVAIL_ALL, "default available = all three");
+    expect(s_ctx.avail == CH_AVAIL_ALL, "default available = all four");
     ch_set_available(&s_ctx, 0xFE);
     expect(s_ctx.avail == (CH_AVAIL_ALL & 0xFE), "available mask clipped");
 }
@@ -186,8 +194,8 @@ static void test_select_cycle(void)
     make_ctx();
     boot(CH_RESTORE_MISSING, 0, 0);
     uint32_t now = 0;
-    const uint8_t down_seq[3] = { 1, 2, 0 };
-    for (int i = 0; i < 3; i++) {
+    const uint8_t down_seq[4] = { 1, 2, 3, 0 };
+    for (int i = 0; i < 4; i++) {
         s_nlogs = 0;
         now += 300;
         tick1(now, CH_EV_DOWN);
@@ -203,10 +211,10 @@ static void test_select_cycle(void)
                "select render = partial measured select frame");
         expect(s_saves == 0, "select writes no NVS (AC-08)");
     }
-    /* UP is the reverse order 0 -> 2 -> 1 -> 0 */
-    const uint8_t up_seq[3] = { 2, 1, 0 };
+    /* UP is the reverse order 0 -> 3 -> 2 -> 1 -> 0 */
+    const uint8_t up_seq[4] = { 3, 2, 1, 0 };
     uint8_t from = 0;
-    for (int i = 0; i < 3; i++) {
+    for (int i = 0; i < 4; i++) {
         s_nlogs = 0;
         now += 300;
         tick1(now, CH_EV_UP);
@@ -233,11 +241,12 @@ static void test_open_back(void)
     make_ctx();
     boot(CH_RESTORE_MISSING, 0, 0);
     uint32_t now = 0;
-    static const char *const cname[3] = { "face", "pokemcp", "wifi" };
-    static const ch_state_t cstate[3] = { CH_ST_CARD_FACE,
+    static const char *const cname[4] = { "face", "clock", "pokemcp", "wifi" };
+    static const ch_state_t cstate[4] = { CH_ST_CARD_FACE,
+                                          CH_ST_CARD_CLOCK,
                                           CH_ST_CARD_POKEMCP,
                                           CH_ST_CARD_WIFISET };
-    for (uint8_t sel = 0; sel < 3; sel++) {
+    for (uint8_t sel = 0; sel < 4; sel++) {
         while (s_ctx.sel != sel) {
             now += 300;
             tick1(now, CH_EV_DOWN);
@@ -264,6 +273,22 @@ static void test_open_back(void)
             expect(s_out.render.kind == CH_RENDER_FACE_CARD, "happy render");
             expect(s_ctx.state == CH_ST_CARD_FACE, "happy keeps state");
         } else if (sel == 1) {
+            /* AC-16(g): CARD_CLOCK short presses are silent no-ops */
+            expect(s_out.render.kind == CH_RENDER_CLOCK_CARD,
+                   "clock render");
+            for (int k = 0; k < 3; k++) {
+                static const ch_event_t kk[3] = { CH_EV_UP, CH_EV_DOWN,
+                                                  CH_EV_OK };
+                s_nlogs = 0;
+                now += 300;
+                tick1(now, kk[k]);
+                expect(s_nlogs == 0, "clock short press prints no line");
+                expect(s_out.render.kind == CH_RENDER_NONE,
+                       "clock short press paints nothing");
+                expect(s_ctx.state == CH_ST_CARD_CLOCK,
+                       "clock short press keeps state");
+            }
+        } else if (sel == 2) {
             expect(s_out.render.kind == CH_RENDER_POKEMCP_CARD,
                    "pokemcp render");
             s_nlogs = 0;
@@ -295,7 +320,7 @@ static void test_open_back(void)
         tick1(now, (i % 2) ? CH_EV_UP : CH_EV_DOWN);
         expect(s_ctx.state == CH_ST_HOME_GRID, "UP/DOWN never opens a card");
     }
-    expect(s_saves == 3, "no extra NVS writes while scrolling");
+    expect(s_saves == 4, "no extra NVS writes while scrolling");
 }
 
 /* --------------------------- AC-05 blocked ------------------------------- */
@@ -303,29 +328,29 @@ static void test_open_back(void)
 static void test_blocked(void)
 {
     make_ctx();
-    ch_set_available(&s_ctx, (uint8_t)(CH_AVAIL_ALL & ~0x02u));  /* PokeMCP off */
-    boot(CH_RESTORE_OK, 1, 0);
-    expect(s_ctx.avail == 0x05u, "available mask 0x05 (PokeMCP preparing)");
+    ch_set_available(&s_ctx, (uint8_t)(CH_AVAIL_ALL & ~0x04u));  /* PokeMCP off */
+    boot(CH_RESTORE_OK, 2, 0);
+    expect(s_ctx.avail == 0x0Bu, "available mask 0x0B (PokeMCP preparing)");
     uint32_t now = 0;
     s_nlogs = 0;
     now += 300;
     tick1(now, CH_EV_OK);
-    expect_log(find_log("ui: home blocked", 0), "ui: home blocked sel=1",
-               "AC-05 blocked log");
-    expect(s_ctx.state == CH_ST_HOME_GRID && s_ctx.sel == 1, "stays home");
+    expect_log(find_log("ui: home blocked", 0), "ui: home blocked sel=2",
+               "AC-07 blocked log");
+    expect(s_ctx.state == CH_ST_HOME_GRID && s_ctx.sel == 2, "stays home");
     expect(s_saves == 0, "blocked OK writes no NVS");
     expect(s_out.render.kind == CH_RENDER_NONE, "blocked OK paints nothing");
     expect(s_ctx.entered == 0, "blocked OK does not enter");
-    /* the other two cards still open */
+    /* the other cards still open */
     s_nlogs = 0;
     now += 300;
     tick1(now, CH_EV_DOWN);
-    expect(s_ctx.sel == 2, "DOWN from preparing card still selects");
+    expect(s_ctx.sel == 3, "DOWN from preparing card still selects");
     s_nlogs = 0;
     now += 300;
     tick1(now, CH_EV_OK);
-    expect(find_log("ui: open card=wifi sel=2", 0) >= 0, "wifi opens");
-    expect(s_saves == 1 && s_save_val == 2, "wifi entry writes sel=2 once");
+    expect(find_log("ui: open card=wifi sel=3", 0) >= 0, "wifi opens");
+    expect(s_saves == 1 && s_save_val == 3, "wifi entry writes sel=3 once");
 }
 
 /* ---------------------------- AC-06 long OK ------------------------------ */
@@ -352,14 +377,14 @@ static void test_dim_home(void)
     make_ctx();
     boot(CH_RESTORE_OK, 1, 0);
     uint32_t now = 0;
-    /* idle to DIM at 60 s */
+    /* idle to DIM at 30 s (AC-17) */
     s_nlogs = 0;
-    while (now < 60000u) {
+    while (now < 30000u) {
         now += T;
         tick(now, NULL, 0);
     }
-    expect_log(find_log("ui: power=dim", 0), "ui: power=dim (idle_ms=60000)",
-               "HOME_GRID dim at 60 s");
+    expect_log(find_log("ui: power=dim", 0), "ui: power=dim (idle_ms=30000)",
+               "HOME_GRID dim at 30 s");
     expect(s_ctx.power == CH_PWR_DIM && s_out.power_set &&
            s_out.power == CH_PWR_DIM, "power DIM request");
     expect(s_out.render.kind == CH_RENDER_NONE, "dim paints no frame");
@@ -369,7 +394,7 @@ static void test_dim_home(void)
         make_ctx();
         boot(CH_RESTORE_OK, 1, 0);
         now = 0;
-        while (now < 60000u) {
+        while (now < 30000u) {
             now += T;
             tick(now, NULL, 0);
         }
@@ -405,7 +430,7 @@ static void test_dim_card(void)
         now += T;
         tick(now, NULL, 0);
     }
-    expect(s_ctx.power == CH_PWR_DIM, "card dim at 60 s");
+    expect(s_ctx.power == CH_PWR_DIM, "card dim at 30 s");
     s_nlogs = 0;
     now += T;
     tick1(now, CH_EV_OK);
@@ -413,6 +438,7 @@ static void test_dim_card(void)
     expect(s_out.render.kind == CH_RENDER_FACE_CARD, "key applied: happy");
     expect(find_log("face: happy", 0) >= 0, "face: happy after dim key");
     expect(s_ctx.state == CH_ST_CARD_FACE, "still CARD_FACE");
+    expect(count_log("ui: wake") == 0, "CARD_* dim wake prints no wake line");
 }
 
 static void test_off_wake(void)
@@ -421,12 +447,12 @@ static void test_off_wake(void)
     boot(CH_RESTORE_OK, 2, 0);
     uint32_t now = 0;
     s_nlogs = 0;
-    while (now < 180000u) {
+    while (now < 60000u) {
         now += T;
         tick(now, NULL, 0);
     }
-    expect_log(find_log("ui: power=off", 0), "ui: power=off (idle_ms=180000)",
-               "off at 180 s");
+    expect_log(find_log("ui: power=off", 0), "ui: power=off (idle_ms=60000)",
+               "off at 60 s");
     expect(s_ctx.power == CH_PWR_OFF && s_out.power_set &&
            s_out.power == CH_PWR_OFF, "power OFF request");
     s_nlogs = 0;
@@ -452,7 +478,7 @@ static void test_off_wake(void)
         now += T;
         tick(now, NULL, 0);
     }
-    expect(s_ctx.power == CH_PWR_OFF, "card off at 180 s");
+    expect(s_ctx.power == CH_PWR_OFF, "card off at 60 s");
     s_nlogs = 0;
     now += T;
     tick1(now, CH_EV_LONG_OK);
@@ -486,6 +512,119 @@ static void test_happy_expiry(void)
     expect(frames == 1 && !s_ctx.happy, "happy expires once after 900 ms");
 }
 
+/* ------------------- v0.6 AC-16/AC-17 clock page power ------------------- */
+
+static void test_power_boundaries(void)
+{
+    make_ctx();
+    boot(CH_RESTORE_OK, 0, 0);
+    uint32_t now = 0;
+    s_nlogs = 0;
+    while (now < 29950u) {              /* 29.95 s: still ON */
+        now += T;
+        tick(now, NULL, 0);
+    }
+    expect(s_ctx.power == CH_PWR_ON, "29.95 s still ON");
+    expect(count_log("ui: power=") == 0, "no power line before 30 s");
+    now = 30000u;
+    tick(now, NULL, 0);
+    expect(s_ctx.power == CH_PWR_DIM, "30.0 s -> DIM");
+    expect_log(find_log("ui: power=dim", 0), "ui: power=dim (idle_ms=30000)",
+               "dim at exactly 30 s");
+    expect(count_log("ui: power=dim") == 1, "exactly one dim line");
+    while (now < 59950u) {              /* 59.95 s: still DIM */
+        now += T;
+        tick(now, NULL, 0);
+    }
+    expect(s_ctx.power == CH_PWR_DIM, "59.95 s still DIM");
+    now = 60000u;
+    tick(now, NULL, 0);
+    expect(s_ctx.power == CH_PWR_OFF, "60.0 s -> OFF");
+    expect_log(find_log("ui: power=off", 0), "ui: power=off (idle_ms=60000)",
+               "off at exactly 60 s");
+    expect(count_log("ui: power=off") == 1, "exactly one off line");
+    /* no repeat while off */
+    for (int i = 0; i < 20; i++) {
+        now += T;
+        tick(now, NULL, 0);
+    }
+    expect(count_log("ui: power=off") == 1 && count_log("ui: power=dim") == 1,
+           "no repeated power lines");
+}
+
+static void test_dim_clock(void)
+{
+    /* CARD_CLOCK: DIM key restores the light and applies the key silently */
+    make_ctx();
+    boot(CH_RESTORE_OK, 1, 0);
+    uint32_t now = 0;
+    now += T;
+    tick1(now, CH_EV_OK);               /* enter clock (sel 1) */
+    expect(s_ctx.state == CH_ST_CARD_CLOCK, "entered clock");
+    expect_log(find_log("ui: open", 0), "ui: open card=clock sel=1",
+               "clock open log");
+    s_nlogs = 0;
+    while (s_ctx.power == CH_PWR_ON && now < 600000u) {
+        now += T;
+        tick(now, NULL, 0);
+    }
+    expect(s_ctx.power == CH_PWR_DIM, "clock dim at 30 s");
+    s_nlogs = 0;
+    now += T;
+    tick1(now, CH_EV_OK);               /* short OK: silent no-op */
+    expect(s_ctx.power == CH_PWR_ON, "clock dim key restores light");
+    expect(s_ctx.state == CH_ST_CARD_CLOCK, "still CARD_CLOCK");
+    expect(s_nlogs == 0, "clock dim short OK: no wake line, no log");
+    expect(s_out.render.kind == CH_RENDER_NONE, "clock dim short OK paints nothing");
+    /* LONG_OK at DIM works normally (back to home, no wake line) */
+    now += 1000;
+    tick(now, NULL, 0);
+    while (s_ctx.power == CH_PWR_ON && now < 900000u) {
+        now += T;
+        tick(now, NULL, 0);
+    }
+    s_nlogs = 0;
+    now += T;
+    tick1(now, CH_EV_LONG_OK);
+    expect(s_ctx.state == CH_ST_HOME_GRID && s_ctx.sel == 1,
+           "clock LONG_OK back to HOME_GRID sel=1");
+    expect_log(find_log("ui: back", 0), "ui: back from=clock sel=1",
+               "clock back log");
+    expect(count_log("ui: wake") == 0, "CARD_* dim wake prints no wake line");
+}
+
+static void test_off_from_clock(void)
+{
+    make_ctx();
+    boot(CH_RESTORE_OK, 1, 0);
+    uint32_t now = 0;
+    now += T;
+    tick1(now, CH_EV_OK);
+    expect(s_ctx.state == CH_ST_CARD_CLOCK, "entered clock");
+    s_nlogs = 0;
+    while (s_ctx.power != CH_PWR_OFF && now < 600000u) {
+        now += T;
+        tick(now, NULL, 0);
+    }
+    expect(s_ctx.power == CH_PWR_OFF, "clock off at 60 s");
+    expect_log(find_log("ui: power=off", 0), "ui: power=off (idle_ms=60000)",
+               "clock off line");
+    expect(count_log("ui: back") == 0, "OFF is not a back line");
+    /* OFF wake: any key -> HOME_GRID, sel unchanged, key consumed */
+    s_nlogs = 0;
+    now += T;
+    tick1(now, CH_EV_OK);
+    expect(s_ctx.state == CH_ST_HOME_GRID && s_ctx.sel == 1 &&
+           s_ctx.power == CH_PWR_ON, "off wake from clock -> HOME_GRID sel=1");
+    expect_log(find_log("ui: wake", 0), "ui: wake sel=1",
+               "off wake from clock log");
+    expect(count_log("ui: back") == 0 && count_log("ui: open") == 0,
+           "wake key consumed (no open/back)");
+    expect(s_out.render.kind == CH_RENDER_HOME_GRID &&
+           s_out.render.sel == 1 && !s_out.render.measure,
+           "wake repaint = full HOME_GRID, not measured");
+}
+
 int main(void)
 {
     test_classify();
@@ -498,11 +637,14 @@ int main(void)
     test_dim_card();
     test_off_wake();
     test_happy_expiry();
+    test_power_boundaries();
+    test_dim_clock();
+    test_off_from_clock();
     if (s_fails != 0) {
         printf("FAILED %d\n", s_fails);
         return 1;
     }
-    printf("PASS test_cardhome_sm (CARDHOME-V1.2 HOME_GRID transitions, "
-           "AC-03/04/05/06/07/08/11/15)\n");
+    printf("PASS test_cardhome_sm (CARDHOME-V0.6 4-card transitions, "
+           "AC-05..AC-17)\n");
     return 0;
 }
