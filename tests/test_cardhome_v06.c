@@ -538,7 +538,8 @@ typedef struct {
     uint8_t kind;      /* 0 HOME, 1 face, 2 clock, 3 pokemcp, 4 wifi */
     uint8_t sel;       /* HOME sel; clock hh                          */
     uint8_t avail;     /* HOME avail; clock mm                        */
-    uint8_t extra;     /* wifi scene; clock: 0 valid, 1 unsync        */
+    uint8_t extra;     /* wifi scene; clock: 0 valid 70 %, 1 unsync
+                          70 %, 2 valid --% (none)                    */
 } cap_scene_t;
 
 static const cap_scene_t s_cap[] = {
@@ -552,7 +553,7 @@ static const cap_scene_t s_cap[] = {
       V06_AVAIL_ALL & ~V06_AVAIL_POKEMCP, 0 },
     { "v06_entered_face", 1, 0, 0, 0 },
     { "clk_card_1504", 2, 15, 4, 0 },
-    { "clk_card_0905", 2, 9, 5, 0 },
+    { "clk_card_0905", 2, 9, 5, 2 },
     { "clk_card_1000", 2, 10, 0, 0 },
     { "clk_card_unsync", 2, 0, 0, 1 },
     { "clk_card_2359", 2, 23, 59, 0 },
@@ -575,8 +576,9 @@ static void scene_paint(const cap_scene_t *s)
     } else if (s->kind == 1) {
         render_face_card();
     } else if (s->kind == 2) {
-        render_clock_card(s->sel, s->avail, s->extra == 0,
-                          (s->sel == 10 && s->avail == 0) ? 100 : 70);
+        int batt = (s->sel == 10 && s->avail == 0) ? 100
+                 : (s->extra == 2) ? -1 : 70;
+        render_clock_card(s->sel, s->avail, s->extra != 1, batt);
     } else if (s->kind == 3) {
         render_pokemcp_card();
     } else {

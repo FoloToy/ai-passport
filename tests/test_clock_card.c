@@ -311,7 +311,7 @@ static void write_bar_crops(void)
     if (s_outdir[0] == '\0') {
         return;
     }
-    static const char *names[3] = { "fc_bar_70", "fc_bar_none", "fc_bar_100" };
+    static const char *names[3] = { "clk_bar_70", "clk_bar_none", "clk_bar_100" };
     for (int s = 0; s < 3; s++) {
         char path[512];
         snprintf(path, sizeof(path), "%s/%s.raw", s_outdir, names[s]);

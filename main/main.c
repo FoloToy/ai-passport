@@ -566,29 +566,30 @@ static const struct {
     uint8_t sel;        /* HOME sel; clock hh                          */
     uint8_t avail;      /* HOME avail; clock mm                        */
     uint8_t extra;      /* wifi scene; clock: 0 valid, 1 unsync        */
+    int8_t batt;        /* clock: battery pct (-1 = none)              */
 } s_v06_scenes[] = {
-    { 0, 0, V06_AVAIL_ALL, 0 },        /* v06_home_face (S1)              */
-    { 0, 1, V06_AVAIL_ALL, 0 },        /* v06_home_clock (S2)             */
-    { 0, 2, V06_AVAIL_ALL, 0 },        /* v06_home_pokemcp (S3)           */
-    { 0, 3, V06_AVAIL_ALL, 0 },        /* v06_home_wifi (S4)              */
-    { 0, 2, V06_AVAIL_NO_POKE, 0 },    /* v06_home_poke_preparing (S5)    */
-    { 0, 0, V06_AVAIL_NO_POKE, 0 },    /* v06_home_poke_preparing_unselected (S9) */
-    { 1, 0, V06_AVAIL_ALL, 0 },        /* v06_entered_face (S8)           */
-    { 2, 15, 4, 0 },                   /* clk_card_1504 (70 %)            */
-    { 2, 9, 5, 0 },                    /* clk_card_0905                   */
-    { 2, 10, 0, 0 },                   /* clk_card_1000                   */
-    { 2, 0, 0, 1 },                    /* clk_card_unsync (--:--)         */
-    { 2, 23, 59, 0 },                  /* clk_card_2359                   */
-    { 2, 0, 0, 0 },                    /* clk_card_0000                   */
-    { 3, 0, V06_AVAIL_ALL, 0 },        /* v06_entered_pokemcp             */
-    { 4, 0, 0, WIFI_SCENE_QR },            /* ws_qr            */
-    { 4, 0, 0, WIFI_SCENE_WAIT },          /* ws_wait          */
-    { 4, 0, 0, WIFI_SCENE_JOIN },          /* ws_join          */
-    { 4, 0, 0, WIFI_SCENE_DONE },          /* ws_ok (WF_DONE)  */
-    { 4, 0, 0, WIFI_SCENE_FAIL_PASS },     /* ws_fail_pass     */
-    { 4, 0, 0, WIFI_SCENE_FAIL_NOTFOUND }, /* ws_fail_notfound */
-    { 4, 0, 0, WIFI_SCENE_FAIL_OTHER },    /* ws_fail_other    */
-    { 4, 0, 0, WIFI_SCENE_TIMEOUT },       /* ws_timeout       */
+    { 0, 0, V06_AVAIL_ALL, 0, 0 },        /* v06_home_face (S1)              */
+    { 0, 1, V06_AVAIL_ALL, 0, 0 },        /* v06_home_clock (S2)             */
+    { 0, 2, V06_AVAIL_ALL, 0, 0 },        /* v06_home_pokemcp (S3)           */
+    { 0, 3, V06_AVAIL_ALL, 0, 0 },        /* v06_home_wifi (S4)              */
+    { 0, 2, V06_AVAIL_NO_POKE, 0, 0 },    /* v06_home_poke_preparing (S5)    */
+    { 0, 0, V06_AVAIL_NO_POKE, 0, 0 },    /* v06_home_poke_preparing_unselected (S9) */
+    { 1, 0, V06_AVAIL_ALL, 0, 0 },        /* v06_entered_face (S8)           */
+    { 2, 15, 4, 0, 70 },                  /* clk_card_1504 (70 %)            */
+    { 2, 9, 5, 0, -1 },                   /* clk_card_0905 (--%)             */
+    { 2, 10, 0, 0, 100 },                 /* clk_card_1000 (100 %)           */
+    { 2, 0, 0, 1, 70 },                   /* clk_card_unsync (--:--)         */
+    { 2, 23, 59, 0, 70 },                 /* clk_card_2359                   */
+    { 2, 0, 0, 0, 70 },                   /* clk_card_0000                   */
+    { 3, 0, V06_AVAIL_ALL, 0, 0 },        /* v06_entered_pokemcp             */
+    { 4, 0, 0, WIFI_SCENE_QR, 0 },            /* ws_qr            */
+    { 4, 0, 0, WIFI_SCENE_WAIT, 0 },          /* ws_wait          */
+    { 4, 0, 0, WIFI_SCENE_JOIN, 0 },          /* ws_join          */
+    { 4, 0, 0, WIFI_SCENE_DONE, 0 },          /* ws_ok (WF_DONE)  */
+    { 4, 0, 0, WIFI_SCENE_FAIL_PASS, 0 },     /* ws_fail_pass     */
+    { 4, 0, 0, WIFI_SCENE_FAIL_NOTFOUND, 0 }, /* ws_fail_notfound */
+    { 4, 0, 0, WIFI_SCENE_FAIL_OTHER, 0 },    /* ws_fail_other    */
+    { 4, 0, 0, WIFI_SCENE_TIMEOUT, 0 },       /* ws_timeout       */
 };
 
 static void capture_v06_scenes(void)
@@ -604,11 +605,10 @@ static void capture_v06_scenes(void)
             render_face_card();
             break;
         case 2:
-            /* clk_card_* golden battery: 70 % except 1000 (100 %) */
+            /* clk_card_*: battery 70 % except 0905 (--%, none) and 1000 (100 %) */
             render_clock_card(s_v06_scenes[i].sel, s_v06_scenes[i].avail,
                               s_v06_scenes[i].extra == 0,
-                              (s_v06_scenes[i].sel == 10 &&
-                               s_v06_scenes[i].avail == 0) ? 100 : 70);
+                              s_v06_scenes[i].batt);
             break;
         case 3:
             render_pokemcp_card();
