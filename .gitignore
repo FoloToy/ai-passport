@@ -15,3 +15,8 @@ managed_components/
 # local variant build dirs (debug dump / clk seam)
 build-dump/
 build-clk/
+
+# Python caches / coverage artifacts
+__pycache__/
+*.pyc
+.coverage
