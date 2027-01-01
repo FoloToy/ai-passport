@@ -944,7 +944,7 @@ void render_pokemcp_card(void)
  * fill round(20*pct) wide from x=127 (0 % = empty), none for unknown. */
 static void clock_batt_paint(int batt_pct)
 {
-    char buf[8];
+    char buf[16];   /* gcc -Wformat-truncation: "%u%%" may need 12 bytes */
     int disp = face_batt_disp(batt_pct);
     if (disp < 0) {
         snprintf(buf, sizeof(buf), "--%%");
